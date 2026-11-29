@@ -1,12 +1,12 @@
 from fastapi import APIRouter, Request
 
-from app.deps import can, coarse
+from app.deps import can, coarse, require
 from app.db.neo4j import get_session
 
 router = APIRouter(prefix="/places", tags=["places"])
 
 
-@router.get("/points")
+@router.get("/points", dependencies=[require("CAN_VIEW_MAP")])
 async def get_points(request: Request):
     """Return all photos with GPS as compact [lat, lng, path] tuples."""
     async with get_session() as session:

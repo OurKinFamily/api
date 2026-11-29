@@ -214,9 +214,9 @@ async def test_with_exact_locations_the_detail_keeps_the_spot(detail, monkeypatc
 ])
 async def test_map_pins_are_blurred_without_exact_locations(monkeypatch, module, path):
     _graph_returning(monkeypatch, module, ROWS)
-    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_MAP": None})
     assert (await _get(path)).json()["points"] == [[42.82, -71.06, "archive/2026/11/a.jpg"]]
-    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_EXACT_LOCATIONS": "all"})
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_MAP": None, "CAN_VIEW_EXACT_LOCATIONS": "all"})
     assert (await _get(path)).json()["points"] == [[42.816331, -71.064021, "archive/2026/11/a.jpg"]]
 
 
@@ -244,3 +244,12 @@ async def test_the_original_jpeg_loses_its_gps_without_exact_locations(monkeypat
     _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_EXACT_LOCATIONS": "all"})
     r = await _get("/media/archive/a.jpg")
     assert r.content == buf.getvalue()
+
+
+# ── CAN_VIEW_MAP ───────────────────────────────────────────────────────────
+# No map at all — the Places page and a person's Travel tab are both maps.
+
+@pytest.mark.parametrize("path", ["/places/points", "/people/p1/travel/points"])
+async def test_without_the_map_the_pins_are_refused(monkeypatch, path):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_EXACT_LOCATIONS": "all"})
+    assert (await _get(path)).status_code == 403

@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 from app.config import with_v
 from app.db.neo4j import get_session
-from app.deps import can, coarse
+from app.deps import can, coarse, require
 from app.log import logger
 from app.models.person import Person, PersonCreate, RelationshipAdd
 
@@ -1404,7 +1404,7 @@ async def remove_connection(person_id: str, other_id: str, request: Request):
         ).info("connection deleted")
 
 
-@router.get("/{person_id}/travel/points")
+@router.get("/{person_id}/travel/points", dependencies=[require("CAN_VIEW_MAP")])
 async def get_person_travel_points(person_id: str, request: Request):
     async with get_session() as session:
         result = await session.run(
