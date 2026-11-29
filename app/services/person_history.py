@@ -8,6 +8,11 @@ is recorded as a snapshot of that scope before and after:
       (with "label": "Album", "node": id — an album's name, description…)
   {"kind": "album_media", "album": id, "paths": [...]}
       whether those photos are in that album, and when they were added
+  {"kind": "circle_members", "circle": id, "people": [...]}
+      whether those people are in that circle, with their role and dates
+  {"kind": "circle_whole", "circle": id}
+      the circle itself, everyone in it and who started it — so deleting a
+      circle can be undone whole
   {"kind": "edges", "ids": [person ids], "types": [...], "media": path?}
       the links of those types among those people (and that photo): parents,
       spouses, siblings (which are links to each parent), connections, and
@@ -26,7 +31,7 @@ from app.services import changes as history
 CHANGED_SINCE = "This was changed again since, so undoing would overwrite that."
 
 
-LABELS = ("Person", "Album")      # nodes whose fields can be snapshotted
+LABELS = ("Person", "Album", "Group")   # nodes whose fields can be snapshotted
 
 
 def _plain(v):
@@ -56,6 +61,28 @@ async def snapshot(session, scope: dict) -> dict:
             f"MATCH (n:{label} {{id: $id}}) RETURN properties(n) AS p", id=node)).single()
         props = _plain_props(dict(rec["p"])) if rec else {}
         return {"props": {k: props.get(k) for k in scope["keys"]}}
+    if scope["kind"] == "circle_members":
+        rows = await (await session.run(
+            """
+            MATCH (p:Person)-[r:MEMBER_OF]->(g:Group {id: $gid}) WHERE p.id IN $people
+            RETURN p.id AS p, properties(r) AS props ORDER BY p
+            """, gid=scope["circle"], people=scope["people"])).data()
+        return {"edges": [{"a": r["p"], "b": scope["circle"], "t": "MEMBER_OF",
+                           "props": _plain_props(dict(r["props"]))} for r in rows]}
+    if scope["kind"] == "circle_whole":
+        rec = await (await session.run(
+            """
+            MATCH (g:Group {id: $gid})
+            OPTIONAL MATCH (m:Person)-[r:MEMBER_OF]->(g)
+            OPTIONAL MATCH (s:Person)-[:STARTED_GROUP]->(g)
+            RETURN properties(g) AS g, collect(DISTINCT {p: m.id, props: properties(r)}) AS members,
+                   s.id AS started_by
+            """, gid=scope["circle"])).single()
+        if not rec:
+            return {"circle": None}
+        members = sorted(({"p": m["p"], "props": _plain_props(dict(m["props"]))}
+                          for m in rec["members"] if m["p"]), key=lambda m: m["p"])
+        return {"circle": _plain_props(dict(rec["g"])), "members": members, "started_by": rec["started_by"]}
     if scope["kind"] == "album_media":
         rows = await (await session.run(
             """
@@ -87,6 +114,33 @@ async def restore(session, scope: dict, state: dict) -> None:
     if scope["kind"] == "props":
         label, node = _node(scope)
         await session.run(f"MATCH (n:{label} {{id: $id}}) SET n += $props", id=node, props=state["props"])
+        return
+    if scope["kind"] == "circle_members":
+        keep = {e["a"]: e["props"] for e in state["edges"]}
+        await session.run(
+            """
+            MATCH (p:Person)-[r:MEMBER_OF]->(g:Group {id: $gid})
+            WHERE p.id IN $people AND NOT p.id IN $keep DELETE r
+            """, gid=scope["circle"], people=scope["people"], keep=list(keep))
+        for pid, props in keep.items():
+            await session.run(
+                "MATCH (p:Person {id: $pid}), (g:Group {id: $gid}) MERGE (p)-[r:MEMBER_OF]->(g) SET r = $props",
+                pid=pid, gid=scope["circle"], props=props)
+        return
+    if scope["kind"] == "circle_whole":
+        if state.get("circle") is None:
+            await session.run("MATCH (g:Group {id: $gid}) DETACH DELETE g", gid=scope["circle"])
+            return
+        await session.run("MERGE (g:Group {id: $gid}) SET g = $props", gid=scope["circle"], props=state["circle"])
+        await session.run("MATCH (:Person)-[r:MEMBER_OF]->(g:Group {id: $gid}) DELETE r", gid=scope["circle"])
+        for m in state["members"]:
+            await session.run(
+                "MATCH (p:Person {id: $pid}), (g:Group {id: $gid}) MERGE (p)-[r:MEMBER_OF]->(g) SET r = $props",
+                pid=m["p"], gid=scope["circle"], props=m["props"])
+        if state.get("started_by"):
+            await session.run(
+                "MATCH (p:Person {id: $pid}), (g:Group {id: $gid}) MERGE (p)-[:STARTED_GROUP]->(g)",
+                pid=state["started_by"], gid=scope["circle"])
         return
     if scope["kind"] == "album_media":
         keep = {e["b"]: e["props"] for e in state["edges"]}
@@ -138,7 +192,7 @@ async def undo(ch: dict, request: Request, batch_id: str | None = None) -> dict:
     scope = a.get("scope")
     if not scope:
         raise HTTPException(409, "That change can't be undone here.")
-    after_state = {k: a[k] for k in ("props", "edges") if k in a}
+    after_state = {k: a[k] for k in ("props", "edges", "circle", "members", "started_by") if k in a}
     async with get_session() as session:
         if await snapshot(session, scope) != after_state:
             raise HTTPException(409, CHANGED_SINCE)

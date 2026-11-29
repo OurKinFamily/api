@@ -64,6 +64,7 @@ ENTITLED_WRITES = {
     ("POST", "/face-tags/reject"),
     ("POST", "/people/"), ("POST", "/people"),                      # CAN_ADD_PEOPLE
     ("POST", "/albums/"), ("POST", "/albums"),                      # CAN_CREATE_ALBUMS
+    ("POST", "/groups/"), ("POST", "/groups"),                      # CAN_CREATE_CIRCLES
 }
 # People changes carry the person's id in the path; each endpoint checks its
 # own flag (app/routers/people.py).
@@ -78,6 +79,9 @@ ENTITLED_WRITE_PATTERNS = (
     # Albums: each endpoint checks its flag and scope (app/routers/albums.py).
     ("PATCH", re.compile(r"^/albums/[^/]+$")), ("DELETE", re.compile(r"^/albums/[^/]+$")),
     ("POST", re.compile(r"^/albums/[^/]+/media$")), ("DELETE", re.compile(r"^/albums/[^/]+/media$")),
+    # Circles: each endpoint checks its flag and scope (app/routers/groups.py).
+    ("PATCH", re.compile(r"^/groups/[^/]+$")), ("DELETE", re.compile(r"^/groups/[^/]+$")),
+    ("POST", re.compile(r"^/groups/[^/]+/members$")), ("DELETE", re.compile(r"^/groups/[^/]+/members/[^/]+$")),
 )
 
 
