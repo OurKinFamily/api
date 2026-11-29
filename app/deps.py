@@ -36,7 +36,7 @@ def current_email(request: Request) -> str | None:
     return request.headers.get(CF_EMAIL_HEADER) or os.environ.get("DEV_USER_EMAIL") or None
 
 
-def can(request: Request, key: str) -> bool:
+def can(request: Request, key: str, legacy: bool = True) -> bool:
     """May whoever is asking do KEY? The one question every check asks.
 
     Signed in: only if their entitlements hold KEY (default deny — a flag
@@ -44,10 +44,14 @@ def can(request: Request, key: str) -> bool:
     Cloudflare Access in front, or a local dev shell — where every read was
     open to whoever got through, and still is until Access is switched off at
     release. Code asks for a flag, never a role.
+
+    LEGACY is what a request without a session gets — True (open) for the
+    archive's ordinary reads, but a check that was admin-only before sessions
+    existed passes is_admin_request(request) so it doesn't fall open.
     """
     user = current_user(request)
     if user is None:
-        return True
+        return legacy
     return key in (user.get("entitlements") or {})
 
 

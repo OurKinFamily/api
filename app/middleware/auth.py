@@ -15,7 +15,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from app.deps import can_see_gallery, current_email, is_admin_email, is_owner_request
+from app.deps import can_see_gallery, current_email, current_user, is_admin_email, is_owner_request
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -37,6 +37,19 @@ def _public_write(path: str) -> bool:
     return path in PUBLIC_WRITE_PATHS or path.startswith(PUBLIC_WRITE_PREFIXES)
 
 
+# Changes a signed-in non-owner may attempt, because the handler itself checks
+# a CAN_* flag (app.deps.require). Everything not listed stays refused here —
+# adding an entry is a promise that the endpoint guards itself. Method + path.
+ENTITLED_WRITES = {
+    ("PUT", "/me/favorites"), ("DELETE", "/me/favorites"),        # CAN_FAVORITE
+}
+
+
+def _entitled_write(request: Request) -> bool:
+    return (current_user(request) is not None
+            and (request.method, request.url.path.removeprefix("/api")) in ENTITLED_WRITES)
+
+
 # Write endpoints open to anyone in GALLERY_EMAILS, not just the owner —
 # uploading photos is a gallery-tier privilege. Prefix-matched (job id follows).
 GALLERY_WRITE_PREFIXES = ("/gallery/upload", "/api/gallery/upload")
@@ -52,6 +65,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             request.method in WRITE_METHODS
             and request.url.path not in READ_ONLY_WRITE_PATHS
             and not _public_write(request.url.path)
+            and not _entitled_write(request)
             and not (is_owner_request(request) or is_admin_email(email))
         ):
             # Gallery users may upload, even though the rest of the write API is

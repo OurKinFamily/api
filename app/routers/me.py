@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Request, Query
 from app.config import with_v
 from app.db.neo4j import get_session
 from app.log import logger
-from app.deps import current_email, current_user
+from app.deps import can, current_email, current_user, is_admin_request, require
 
 router = APIRouter(prefix="/me", tags=["me"])
 
@@ -48,8 +48,7 @@ async def favorites_paths(request: Request, viewer_id: str | None = None) -> lis
 
     viewer_id: admin-only override for preview-as-person mode.
     """
-    from app.deps import is_admin_email
-    if viewer_id and is_admin_email(_current_email(request)):
+    if viewer_id and can(request, "CAN_VIEW_OTHERS_FAVORITES", legacy=is_admin_request(request)):
         user_id = viewer_id
     else:
         user_id = await _require_user_id(request)
@@ -68,8 +67,7 @@ async def favorites_paths(request: Request, viewer_id: str | None = None) -> lis
 @router.get("/favorites")
 async def favorites(request: Request, limit: int = 100, offset: int = 0, viewer_id: str | None = None):
     """Full list of favorited media, most-recently-favorited first."""
-    from app.deps import is_admin_email
-    if viewer_id and is_admin_email(_current_email(request)):
+    if viewer_id and can(request, "CAN_VIEW_OTHERS_FAVORITES", legacy=is_admin_request(request)):
         user_id = viewer_id
     else:
         user_id = await _require_user_id(request)
@@ -119,7 +117,7 @@ async def favorites(request: Request, limit: int = 100, offset: int = 0, viewer_
     return {"items": items, "total": total, "offset": offset}
 
 
-@router.put("/favorites", status_code=204)
+@router.put("/favorites", status_code=204, dependencies=[require("CAN_FAVORITE")])
 async def favorite_add(request: Request, path: str = Query(...)):
     """Favorite a media path. Idempotent — repeated calls just refresh `at`."""
     user_id = await _require_user_id(request)
@@ -142,7 +140,7 @@ async def favorite_add(request: Request, path: str = Query(...)):
     ).info("favorite added")
 
 
-@router.delete("/favorites", status_code=204)
+@router.delete("/favorites", status_code=204, dependencies=[require("CAN_FAVORITE")])
 async def favorite_remove(request: Request, path: str = Query(...)):
     user_id = await _require_user_id(request)
     async with get_session() as session:
