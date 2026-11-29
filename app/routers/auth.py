@@ -129,10 +129,16 @@ async def me(request: Request):
 
 # ── Invitations ─────────────────────────────────────────────────────────────
 
+INVITE_GRANTS = ("immediate_family", "extended_family", "everything")
+
+
 class NewInvite(BaseModel):
     email: str
     person_id: str
     role_ids: list[str] = []
+    # What they'll see (app.auth.scope) — chosen in the invite dialog so the
+    # account arrives ready; applied on accept. Empty = just themselves.
+    grants: list[str] = []
 
 
 @router.post("/invites")
@@ -143,6 +149,8 @@ async def create_invite(body: NewInvite, request: Request):
     email = _norm(body.email)
     if "@" not in email:
         raise HTTPException(422, "That doesn't look like an email address.")
+    if any(g not in INVITE_GRANTS for g in body.grants):
+        raise HTTPException(422, "Unknown scope.")
     name = await _person_name(body.person_id)
     if not name:
         raise HTTPException(422, "Every account belongs to a person in the tree — pick one.")
@@ -160,10 +168,16 @@ async def create_invite(body: NewInvite, request: Request):
                         " VALUES (%s, %s, %s, %s, %s, 'sent', NOW(6), %s)",
                         (invite_id, digest, email, body.person_id, me_["id"], me_["id"]))
             for rid in body.role_ids:
-                cur.execute("INSERT INTO invite_roles (invite_id, role_id, created_by) VALUES (%s, %s, %s)",
-                            (invite_id, rid, me_["id"]))
+                # Everyone needn't be given — every account has it.
+                cur.execute("INSERT INTO invite_roles (invite_id, role_id, created_by)"
+                            " SELECT %s, id, %s FROM roles WHERE id = %s AND builtin IS NULL AND deleted_at IS NULL",
+                            (invite_id, me_["id"], rid))
+            for kind in dict.fromkeys(body.grants):
+                cur.execute("INSERT INTO invite_grants (invite_id, kind, created_by) VALUES (%s, %s, %s)",
+                            (invite_id, kind, me_["id"]))
             audit(cur, "invite", actor_id=me_["id"],
-                  after={"email": email, "person_id": body.person_id, "roles": body.role_ids})
+                  after={"email": email, "person_id": body.person_id, "roles": body.role_ids,
+                         "grants": list(dict.fromkeys(body.grants))})
             return invite_id
 
     invite_id = await run_in_threadpool(work)
@@ -227,6 +241,11 @@ async def accept_invite(token: str, body: Accept, request: Request):
                         (uid, inv["email"], hash_password(body.password), inv["person_id"], inv["invited_by"]))
             cur.execute("INSERT INTO user_roles (user_id, role_id, created_by)"
                         " SELECT %s, role_id, %s FROM invite_roles WHERE invite_id = %s",
+                        (uid, inv["invited_by"], inv["id"]))
+            # The scope chosen when inviting becomes theirs, recorded as the
+            # inviter's doing — same as the roles.
+            cur.execute("INSERT INTO user_filters (user_id, kind, created_by)"
+                        " SELECT %s, kind, %s FROM invite_grants WHERE invite_id = %s",
                         (uid, inv["invited_by"], inv["id"]))
             cur.execute("UPDATE invites SET status = 'accepted', accepted_at = NOW(6), accepted_user = %s,"
                         " updated_by = %s WHERE id = %s", (uid, uid, inv["id"]))

@@ -24,13 +24,18 @@ def effective_entitlements(cur, user: dict) -> dict:
         cur.execute("SELECT `key`, acts_on FROM entitlements WHERE status = 'active'")
         return {r["key"]: ("all" if r["acts_on"] else None) for r in cur.fetchall()}
 
+    # Their roles, plus the built-in Everyone role that every account has
+    # (Stephen, 2026-11-29: the basics from day one; db 021).
     cur.execute("""
         SELECT re.entitlement, re.scope
-          FROM user_roles ur
-          JOIN roles r ON r.id = ur.role_id AND r.deleted_at IS NULL
+          FROM roles r
           JOIN role_entitlements re ON re.role_id = r.id AND re.deleted_at IS NULL
           JOIN entitlements e ON e.`key` = re.entitlement AND e.status = 'active' AND e.owner_only = 0
-         WHERE ur.user_id = %s AND ur.deleted_at IS NULL""", (user["id"],))
+         WHERE r.deleted_at IS NULL
+           AND (r.builtin = 'everyone'
+                OR EXISTS (SELECT 1 FROM user_roles ur
+                            WHERE ur.role_id = r.id AND ur.user_id = %s AND ur.deleted_at IS NULL))""",
+                (user["id"],))
     out: dict = {}
     for row in cur.fetchall():
         key, scope = row["entitlement"], row["scope"]
