@@ -274,3 +274,56 @@ class TestRefusals:
     def test_a_missing_file_says_so(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             crop_media(tmp_path, "nope.jpg", RECT)
+
+
+class TestAfterGoingBack:
+    """regression(2026-11-29): after rotate + back-to-original the face
+    thumbnails stayed sideways, and the 👁 'edited' marker stayed although the
+    photo was the original again."""
+
+    def _rotated_with_original(self, tmp_path):
+        photos = tmp_path / "photos"
+        (photos / "archive").mkdir(parents=True)
+        (photos / "originals").mkdir()
+        write_jpeg(photos / "originals" / "p.jpg")                       # 640x480 upright
+        Image.open(photos / "originals" / "p.jpg").transpose(Image.Transpose.ROTATE_270).save(
+            photos / "archive" / "p.jpg", "JPEG")                          # the rotated edit
+        thumb = photos / "__faces" / "crops" / "p.jpg_face0.jpg"
+        thumb.parent.mkdir(parents=True)
+        Image.new("RGB", (60, 40)).save(thumb, "JPEG")                    # sideways thumb
+        faces = {"faces": [{"face_index": 0, "bbox": [100, 50, 140, 110], "crop_path": str(thumb)}]}
+        (photos / "originals" / "p.jpg.faces.json").write_text(json.dumps(faces))
+        (photos / "archive" / "p.jpg.faces.json").write_text(json.dumps(faces))
+        return photos, thumb
+
+    def test_face_thumbnails_are_recut_from_the_restored_picture(self, tmp_path):
+        from app.services.restore import back_to_original
+        photos, thumb = self._rotated_with_original(tmp_path)
+        back_to_original(photos, "archive/p.jpg")
+        with Image.open(thumb) as im:
+            assert im.size == (40, 60)               # the box's shape, upright again
+
+    def test_the_kept_original_goes_once_the_photo_is_it(self, tmp_path):
+        from app.services.restore import back_to_original
+        photos, _ = self._rotated_with_original(tmp_path)
+        result = back_to_original(photos, "archive/p.jpg")
+        assert result["original_removed"] is True
+        assert not (photos / "originals" / "p.jpg").exists()
+        assert not (photos / "originals" / "p.jpg.faces.json").exists()
+
+    def test_nothing_is_removed_if_the_files_somehow_differ(self, tmp_path, monkeypatch):
+        import filecmp
+        from app.services.restore import back_to_original
+        photos, _ = self._rotated_with_original(tmp_path)
+        monkeypatch.setattr(filecmp, "cmp", lambda *a, **k: False)
+        assert back_to_original(photos, "archive/p.jpg")["original_removed"] is False
+        assert (photos / "originals" / "p.jpg").exists()
+
+    def test_a_thumbnail_path_outside_the_archive_is_never_written(self, tmp_path):
+        from app.services.restore import back_to_original
+        photos, _ = self._rotated_with_original(tmp_path)
+        outside = tmp_path / "elsewhere.jpg"
+        faces = {"faces": [{"face_index": 0, "bbox": [100, 50, 140, 110], "crop_path": str(outside)}]}
+        (photos / "originals" / "p.jpg.faces.json").write_text(json.dumps(faces))
+        assert back_to_original(photos, "archive/p.jpg")["faces_recut"] == 0
+        assert not outside.exists()

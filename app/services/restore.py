@@ -221,10 +221,14 @@ def original_path(photos_root: Path, rel_path: str) -> Path:
 def back_to_original(photos_root: Path, rel_path: str, *, thumbs_root=None, cache_roots=None) -> dict:
     """Put the kept original back — undoing every crop, tone and restoration.
 
-    The pixels, the face boxes that match them, and the dimensions in the
-    sidecar go back. Nothing else in the sidecar is touched, so a place or
-    caption set since survives. The original stays kept: it is still the
-    original, and going back twice is harmless.
+    The pixels, the face boxes that match them, the face thumbnails, and the
+    dimensions in the sidecar go back. Nothing else in the sidecar is touched,
+    so a place or caption set since survives.
+
+    Then the kept copy is removed — once the restored file is confirmed
+    identical to it. The photograph IS the original again, so keeping a copy
+    would only leave the viewer saying "this has been edited" when it hasn't;
+    the next edit keeps a fresh one.
 
     Face boxes come from the copy kept beside the original. Originals kept
     before that copy existed (restorations and tone changes before
@@ -253,12 +257,67 @@ def back_to_original(photos_root: Path, rel_path: str, *, thumbs_root=None, cach
     else:
         _rescale_faces(src, w / cur_w, h / cur_h)
     _update_sidecar(src, w, h)
+    recut = _recut_face_thumbs(photos_root, src)
     clear_derived_caches(rel_path, thumbs_root, cache_roots)
     try:
         version = int(src.stat().st_mtime)
     except OSError:
         version = 0
-    return {"width": w, "height": h, "version": version}
+    removed = _forget_original(orig, src)
+    return {"width": w, "height": h, "version": version,
+            "faces_recut": recut, "original_removed": removed}
+
+
+def _recut_face_thumbs(photos_root: Path, src: Path) -> int:
+    """Cut every face thumbnail again from the restored picture.
+
+    A rotation turns the thumbnails along with the photo; putting the
+    original back didn't turn them back. Re-cutting from the restored pixels
+    makes them match whatever happened in between. Thumbnails are the face
+    box exactly (no margin), as the face pipeline cuts them.
+    """
+    import json
+
+    from PIL import Image, ImageOps
+
+    faces_file = Path(str(src) + ".faces.json")
+    if not faces_file.exists():
+        return 0
+    try:
+        faces = json.loads(faces_file.read_text()).get("faces", [])
+    except (json.JSONDecodeError, OSError):
+        return 0
+    root = photos_root.resolve()
+    done = 0
+    with Image.open(src) as im:
+        upright = ImageOps.exif_transpose(im).convert("RGB")
+        for face in faces:
+            box, cp = face.get("bbox"), face.get("crop_path")
+            if not box or len(box) < 4 or not cp:
+                continue
+            out = (Path(cp) if Path(cp).is_absolute() else photos_root / cp).resolve()
+            if not out.is_relative_to(root):
+                continue                     # never write outside the archive
+            x1, y1, x2, y2 = (int(round(v)) for v in box[:4])
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(upright.width, x2), min(upright.height, y2)
+            if x2 - x1 < 2 or y2 - y1 < 2:
+                continue
+            out.parent.mkdir(parents=True, exist_ok=True)
+            upright.crop((x1, y1, x2, y2)).save(out, "JPEG", quality=92)
+            done += 1
+    return done
+
+
+def _forget_original(orig: Path, src: Path) -> bool:
+    """Remove the kept original (and its face boxes) once SRC is byte-for-byte
+    the same file. If they differ, something went wrong — keep everything."""
+    import filecmp
+    if not filecmp.cmp(orig, src, shallow=False):
+        return False
+    orig.unlink()
+    Path(str(orig) + ".faces.json").unlink(missing_ok=True)
+    return True
 
 
 def _rescale_faces(src: Path, scale_x: float, scale_y: float) -> int:
