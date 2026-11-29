@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Request, Query
 from app.config import with_v
 from app.db.neo4j import get_session
 from app.log import logger
-from app.deps import current_email
+from app.deps import current_email, current_user
 
 router = APIRouter(prefix="/me", tags=["me"])
 
@@ -17,6 +17,13 @@ _current_email = current_email
 
 
 async def _require_user_id(request: Request) -> str:
+    # A signed-in account names its Person outright (users.person_id, which
+    # every account must have). Matching on email is the Cloudflare-era way and
+    # only works for the few people whose address sits on their Person node —
+    # an invited account usually isn't one, so every gallery load 404'd here.
+    user = current_user(request)
+    if user and user.get("person_id"):
+        return user["person_id"]
     email = _current_email(request)
     if not email:
         raise HTTPException(401, "Not authenticated")
