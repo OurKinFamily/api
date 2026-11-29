@@ -56,6 +56,8 @@ Good:
 - `face.assigned`, `face.unassigned`, `face.bulk_assigned`
 - `album.media.added`, `album.media.removed`
 - `favorite.added`, `favorite.removed`
+- `change.undone` (one change put back; carries change_id + undo_id), `change.not_recorded` (ERROR: history row failed, edit put back)
+- `activity.not_recorded` (ERROR: a download happened but its note in the activity table failed)
 - `cluster.assigned`, `cluster.skipped`
 - `suggestion.accepted`, `suggestion.rejected`
 - `job.started`, `job.completed`, `job.failed`
@@ -104,6 +106,10 @@ Per router, every mutation endpoint emits one terminal event:
 | `places` | (read-only currently) |
 | `admin` | PUT /avatar → `person.avatar_updated`, etc. |
 | `jobs` | START/COMPLETE/FAIL events |
+| `auth` | POST /login → `auth.signed_in` (failures: `auth.login_failed`), POST /invites → `user.invited`, POST /invite/{t}/accept → `user.joined`, POST /reset-password/{t} → `user.password_reset`, POST /request-access → `user.asked_to_join`, stand-in email → `email.would_send` (link only when local — never ship tokens) |
+| `users_admin` | POST /admin/users/{id}/password-reset → `user.reset_link_sent`, /sign-out-everywhere → `user.signed_out_everywhere`, /disable → `user.disabled`, /enable → `user.enabled` |
+| `permissions_admin` | POST /admin/roles → `role.created`, PUT/DELETE /roles/{r}/entitlements/{k} → `role.granted` / `role.revoked`, PUT/DELETE /users/{u}/roles/{r} → `user.role_added` / `user.role_removed`, PUT/DELETE /users/{u}/overrides/{k} → `user.override_set` / `user.override_cleared`, POST/DELETE /users/{u}/filters → `user.filter_added` / `user.filter_removed` |
+| `changes` | POST /changes/{id}/undo, POST /changes/batch/{b}/undo → `change.undone` per change. Any edit whose history row fails → `change.not_recorded` (error) and the edit is reverted |
 
 ## What NOT to log
 

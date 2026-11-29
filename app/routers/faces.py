@@ -922,6 +922,43 @@ async def search_similar_faces_temporal(body: SearchByPersonTemporalBody):
     }
 
 
+def canonical_crop_path(photo_path: str, face_index) -> str:
+    """Where the face crop for this photograph actually lives.
+
+    Guessing it from the archive path works only when the two agree. The
+    worker files crops by the photograph's DATE, so a mis-dated file sitting
+    in archive/0000/ has its crops under __faces/crops/2025/12/ — the guess
+    misses, the edge is stored without a crop path, and the detail view then
+    renders an <img> with an empty src, which asks for the page itself and
+    404s.
+
+    The sidecar records where the worker put it, so ask that first and fall
+    back to the guess.
+    """
+    if not photo_path or face_index is None:
+        return ""
+
+    sidecar = settings.photos_root / f"{photo_path}.faces.json"
+    if sidecar.exists():
+        try:
+            data = json.loads(sidecar.read_text())
+            for face in data.get("faces", []):
+                if face.get("face_index") != face_index:
+                    continue
+                recorded = (face.get("crop_path") or "").replace("/photos/", "", 1)
+                if recorded and (settings.photos_root / recorded).exists():
+                    return recorded
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    if photo_path.startswith("archive/"):
+        stripped = photo_path[len("archive/"):]
+        candidate = f"__faces/crops/{stripped}_face{face_index}.jpg"
+        if (settings.photos_root / candidate).exists():
+            return candidate
+    return ""
+
+
 @router.post("/search/assign")
 async def bulk_assign_faces(body: dict, request: Request):
     """Assign multiple individual faces to a person.
@@ -938,42 +975,6 @@ async def bulk_assign_faces(body: dict, request: Request):
     faces     = body.get("faces", [])  # list of {photo_path, face_index, crop_path?}
     if not person_id or not faces:
         raise HTTPException(400, "person_id and faces required")
-
-    def _canonical_crop_path(photo_path: str, face_index) -> str:
-        """Where the face crop for this photograph actually lives.
-
-        Guessing it from the archive path works only when the two agree. The
-        worker files crops by the photograph's DATE, so a mis-dated file sitting
-        in archive/0000/ has its crops under __faces/crops/2025/12/ — the guess
-        misses, the edge is stored without a crop path, and the detail view then
-        renders an <img> with an empty src, which asks for the page itself and
-        404s.
-
-        The sidecar records where the worker put it, so ask that first and fall
-        back to the guess.
-        """
-        if not photo_path or face_index is None:
-            return ""
-
-        sidecar = settings.photos_root / f"{photo_path}.faces.json"
-        if sidecar.exists():
-            try:
-                data = json.loads(sidecar.read_text())
-                for face in data.get("faces", []):
-                    if face.get("face_index") != face_index:
-                        continue
-                    recorded = (face.get("crop_path") or "").replace("/photos/", "", 1)
-                    if recorded and (settings.photos_root / recorded).exists():
-                        return recorded
-            except (json.JSONDecodeError, OSError):
-                pass
-
-        if photo_path.startswith("archive/"):
-            stripped = photo_path[len("archive/"):]
-            candidate = f"__faces/crops/{stripped}_face{face_index}.jpg"
-            if (settings.photos_root / candidate).exists():
-                return candidate
-        return ""
 
     by = getattr(request.state, "user_email", None)
     request_id = getattr(request.state, "request_id", None)
@@ -994,7 +995,7 @@ async def bulk_assign_faces(body: dict, request: Request):
     async with get_session() as session:
         for f in faces:
             photo_path = f.get("photo_path", "").replace("/photos/", "", 1)
-            crop_path  = f.get("crop_path",  "").replace("/photos/", "", 1) or _canonical_crop_path(photo_path, f.get("face_index"))
+            crop_path  = f.get("crop_path",  "").replace("/photos/", "", 1) or canonical_crop_path(photo_path, f.get("face_index"))
             face_index = f.get("face_index")
             # The face index records a photo by its DATE-bucket path
             # (e.g. archive/2025/12/…), but mis-dated files live under
@@ -2019,6 +2020,7 @@ async def assign_clusters_bulk(body: BulkAssignBody, request: Request):
     ).start()
 
     person_name = await _get_person_name(body.person_id)
+    await _record_group(request, body.person_id, person_name, faces)
     log.bind(
         event="cluster.assigned.bulk",
         person_id=body.person_id,
@@ -2074,6 +2076,7 @@ async def assign_cluster(cluster_id: str, body: AssignBody, request: Request):
     ).start()
 
     person_name = await _get_person_name(body.person_id)
+    await _record_group(request, body.person_id, person_name, faces)
     log.bind(
         event="cluster.assigned",
         cluster_id=cluster_id,
@@ -2084,6 +2087,19 @@ async def assign_cluster(cluster_id: str, body: AssignBody, request: Request):
         by=getattr(request.state, "user_email", None),
         request_id=getattr(request.state, "request_id", None),
     ).info("cluster assigned to person")
+
+
+async def _record_group(request: Request, person_id: str, name: str | None, faces: list) -> None:
+    """Group tagging on the review pages goes in the change log too — one
+    batch, so the Edits tab offers "Undo all N" for a whole group."""
+    from app.services import changes as history
+    batch = uuid.uuid4().hex[:12]
+    for f in faces:
+        pp, fi = f.get("photo_path"), f.get("face_index")
+        if pp and fi is not None:
+            await history.record(request, "face", pp.replace("/photos/", "", 1), None,
+                                 {"action": "tag", "face_index": fi, "person_id": person_id, "name": name},
+                                 batch_id=batch)
 
 
 @router.post("/skip", status_code=204)

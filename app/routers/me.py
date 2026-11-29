@@ -8,7 +8,8 @@ from fastapi import APIRouter, HTTPException, Request, Query
 from app.config import with_v
 from app.db.neo4j import get_session
 from app.log import logger
-from app.deps import current_email
+from app.deps import can, current_email, current_user, is_admin_request, require
+from app.auth.scope import photo_where
 
 router = APIRouter(prefix="/me", tags=["me"])
 
@@ -17,6 +18,13 @@ _current_email = current_email
 
 
 async def _require_user_id(request: Request) -> str:
+    # A signed-in account names its Person outright (users.person_id, which
+    # every account must have). Matching on email is the Cloudflare-era way and
+    # only works for the few people whose address sits on their Person node —
+    # an invited account usually isn't one, so every gallery load 404'd here.
+    user = current_user(request)
+    if user and user.get("person_id"):
+        return user["person_id"]
     email = _current_email(request)
     if not email:
         raise HTTPException(401, "Not authenticated")
@@ -41,8 +49,7 @@ async def favorites_paths(request: Request, viewer_id: str | None = None) -> lis
 
     viewer_id: admin-only override for preview-as-person mode.
     """
-    from app.deps import is_admin_email
-    if viewer_id and is_admin_email(_current_email(request)):
+    if viewer_id and can(request, "CAN_VIEW_OTHERS_FAVORITES", legacy=is_admin_request(request)):
         user_id = viewer_id
     else:
         user_id = await _require_user_id(request)
@@ -61,21 +68,23 @@ async def favorites_paths(request: Request, viewer_id: str | None = None) -> lis
 @router.get("/favorites")
 async def favorites(request: Request, limit: int = 100, offset: int = 0, viewer_id: str | None = None):
     """Full list of favorited media, most-recently-favorited first."""
-    from app.deps import is_admin_email
-    if viewer_id and is_admin_email(_current_email(request)):
+    if viewer_id and can(request, "CAN_VIEW_OTHERS_FAVORITES", legacy=is_admin_request(request)):
         user_id = viewer_id
     else:
         user_id = await _require_user_id(request)
     async with get_session() as session:
+        # Only favorites still in their scope (app.auth.scope).
+        sc, sp = photo_where(request, "m")
+        sw = f"WHERE {sc}" if sc else ""
         tot_res = await session.run(
-            "MATCH (p:Person {id: $uid})-[:FAVORITED]->(:Media) RETURN count(*) AS n",
-            uid=user_id,
+            f"MATCH (p:Person {{id: $uid}})-[:FAVORITED]->(m:Media) {sw} RETURN count(*) AS n",
+            uid=user_id, **sp,
         )
         total = (await tot_res.single())["n"]
 
         res = await session.run(
-            """
-            MATCH (p:Person {id: $uid})-[r:FAVORITED]->(m:Media)
+            f"""
+            MATCH (p:Person {{id: $uid}})-[r:FAVORITED]->(m:Media) {sw}
             RETURN m.path AS path, m.timestamp AS timestamp,
                    m.width AS width, m.height AS height,
                    m.dominant_color AS dominant_color,
@@ -93,7 +102,7 @@ async def favorites(request: Request, limit: int = 100, offset: int = 0, viewer_
             ORDER BY r.at DESC
             SKIP $offset LIMIT $limit
             """,
-            uid=user_id, offset=offset, limit=limit,
+            uid=user_id, offset=offset, limit=limit, **sp,
         )
         rows = await res.data()
     items = [
@@ -112,7 +121,7 @@ async def favorites(request: Request, limit: int = 100, offset: int = 0, viewer_
     return {"items": items, "total": total, "offset": offset}
 
 
-@router.put("/favorites", status_code=204)
+@router.put("/favorites", status_code=204, dependencies=[require("CAN_FAVORITE")])
 async def favorite_add(request: Request, path: str = Query(...)):
     """Favorite a media path. Idempotent — repeated calls just refresh `at`."""
     user_id = await _require_user_id(request)
@@ -135,7 +144,7 @@ async def favorite_add(request: Request, path: str = Query(...)):
     ).info("favorite added")
 
 
-@router.delete("/favorites", status_code=204)
+@router.delete("/favorites", status_code=204, dependencies=[require("CAN_FAVORITE")])
 async def favorite_remove(request: Request, path: str = Query(...)):
     user_id = await _require_user_id(request)
     async with get_session() as session:

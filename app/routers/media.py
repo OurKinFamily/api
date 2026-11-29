@@ -7,6 +7,42 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 
 from app.config import settings
+from app.deps import can, require
+from app.services import activity
+from app.auth.scope import can_see
+
+# Trees under photos_root that are NOT the photo archive: scrapbook pages,
+# face crops, person avatars, place images, voice recordings. Each will answer
+# to its own flag; everything else (archive/, originals/, and thumb/medium
+# paths, which arrive with "archive/" stripped) is a photo. Listing the
+# exceptions rather than the photo trees means a new tree is locked by default.
+NOT_PHOTOS = frozenset({"heritage", "__faces", "__people", "__places", "voices"})
+
+
+def _guard_photo(path: str, request: Request) -> None:
+    """403 if PATH is an archive photo and the asker may not see photos."""
+    if path.split("/", 1)[0] not in NOT_PHOTOS and not can(request, "CAN_VIEW_PHOTOS"):
+        raise HTTPException(status_code=403, detail="Not allowed")
+
+
+async def _guard_scope(path: str, request: Request) -> None:
+    """404 if PATH is an archive photo outside their scope — for them it
+    doesn't exist (app.auth.scope). Scrapbook pages, face crops and the like
+    aren't photos in this sense."""
+    if path.split("/", 1)[0] in NOT_PHOTOS or path.startswith(("__", "trash/")):
+        return
+    if not await can_see(request, path):
+        raise HTTPException(status_code=404, detail="Not found")
+
+
+def _guard_video(path: str, request: Request) -> None:
+    """403 if PATH is a playable video and the asker may not play videos.
+
+    Wherever the clip lives — archive or a biography's heritage film. Its
+    poster is a .jpg, so the still stays visible under CAN_VIEW_PHOTOS.
+    """
+    if Path(path).suffix.lower() in VIDEO_EXTS and not can(request, "CAN_PLAY_VIDEOS"):
+        raise HTTPException(status_code=403, detail="Not allowed")
 
 router = APIRouter(prefix="/media", tags=["media"])
 
@@ -44,6 +80,33 @@ def cached_file(path: Path, request: Request, media_type: str | None = None):
         return Response(status_code=304, headers={**CACHE_HEADERS, "ETag": etag})
     return FileResponse(path, media_type=media_type,
                         headers={**CACHE_HEADERS, "ETag": etag})
+
+
+JPEG_EXTS = {".jpg", ".jpeg"}
+
+
+def _jpeg_without_gps(path: Path, request: Request) -> Response:
+    """The original JPEG with its GPS taken out (app.services.strip_gps).
+
+    A different ETag from the full file, and `private`: the same URL serves
+    two different bodies depending on who asks, so a shared cache must not
+    hand one person's version to another, and someone who gains the flag
+    must not be stuck with the stripped copy their browser kept.
+
+    Thumbnails and medium sizes are re-encoded webp with no EXIF at all, so
+    only originals need this. Videos and PNGs can carry a location too —
+    not handled yet (AUTH-NOTES.md).
+    """
+    from app.services.strip_gps import strip_jpeg_gps
+    try:
+        st = path.stat()
+    except OSError:
+        raise HTTPException(status_code=404, detail="Not found")
+    etag = f'"{int(st.st_mtime)}-{st.st_size}-nogps"'
+    headers = {"Cache-Control": "private, max-age=0, must-revalidate", "ETag": etag}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(strip_jpeg_gps(path.read_bytes()), media_type="image/jpeg", headers=headers)
 
 
 THUMBS_ROOT = settings.photos_root / "__thumbs"
@@ -96,6 +159,8 @@ def _srt_to_vtt(srt: str) -> str:
 
 @router.get("/thumb/{path:path}")
 async def serve_thumb(path: str, request: Request):
+    _guard_photo(path, request)
+    await _guard_scope(path, request)
     # Photo paths in DB are "archive/YYYY/MM/..." but thumbs omit the "archive/" prefix
     thumb_path = path.removeprefix("archive/")
     thumb = (THUMBS_ROOT / (thumb_path + ".webp")).resolve()
@@ -105,6 +170,11 @@ async def serve_thumb(path: str, request: Request):
         raise HTTPException(status_code=403, detail="Forbidden")
     if thumb.exists():
         return cached_file(thumb, request, "image/webp")
+    # A thumbnail cut on the fly earlier (see fallback 2) — served before
+    # looking for the source, which may since have moved (to the trash).
+    made = (THUMB_FALLBACK_ROOT / (thumb_path + ".webp")).resolve()
+    if made.is_relative_to(THUMB_FALLBACK_ROOT.resolve()) and made.exists():
+        return cached_file(made, request, "image/webp")
 
     # Resolve source under photos_root. Archive paths arrive with the
     # "archive/" prefix stripped (gallery convention); other trees like
@@ -112,6 +182,9 @@ async def serve_thumb(path: str, request: Request):
     candidates = [settings.photos_root / path]
     if not path.startswith("archive/"):
         candidates.append(settings.photos_root / "archive" / path)
+    # A deleted photo's file waits in trash/<its path> (Admin → Trash lists
+    # it, and needs its thumbnail).
+    candidates.append(settings.photos_root / "trash" / ("archive/" + thumb_path))
     src = next((c.resolve() for c in candidates if c.exists()), None)
     if src is not None:
         try:
@@ -149,7 +222,10 @@ async def serve_thumb(path: str, request: Request):
 
 
 @router.get("/vtt/{path:path}")
-async def serve_vtt(path: str):
+async def serve_vtt(path: str, request: Request):
+    _guard_photo(path, request)
+    await _guard_scope(path, request)
+    _guard_video(path, request)
     # path is the video path; the .srt sits next to it (video stem + .srt)
     video = (settings.photos_root / path).resolve()
     try:
@@ -166,6 +242,8 @@ async def serve_vtt(path: str):
 @router.get("/medium/{path:path}")
 async def serve_medium(path: str, request: Request):
     """Medium-res webp (longest edge MEDIUM_MAX). Generated on first request, cached on disk."""
+    _guard_photo(path, request)
+    await _guard_scope(path, request)
     src_rel = path.removeprefix("archive/")
     cached = (MEDIUM_ROOT / (src_rel + ".webp")).resolve()
     try:
@@ -209,8 +287,11 @@ async def serve_medium(path: str, request: Request):
 
 
 
-@router.get("/{path:path}")
-async def serve_media(path: str, request: Request):
+async def _archive_file(path: str, request: Request) -> Path:
+    """The file at PATH, after the photo/video guards, never outside the archive."""
+    _guard_photo(path, request)
+    await _guard_scope(path, request)
+    _guard_video(path, request)
     full_path = settings.photos_root / path
     if not full_path.exists() or not full_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
@@ -218,6 +299,77 @@ async def serve_media(path: str, request: Request):
         full_path.resolve().relative_to(settings.photos_root.resolve())
     except ValueError:
         raise HTTPException(status_code=403, detail="Forbidden")
+    return full_path
+
+
+async def _taken(rel: str) -> str | None:
+    """The archive's date for a photo (corrections included). A kept
+    original (originals/…) shares its photo's date."""
+    from app.db.neo4j import get_session
+    path = "archive/" + rel.removeprefix("originals/") if rel.startswith("originals/") else rel
+    try:
+        async with get_session() as s:
+            rec = await (await s.run("MATCH (m:Media {path: $p}) RETURN m.timestamp AS t", p=path)).single()
+        return rec["t"] if rec else None
+    except Exception:   # noqa: BLE001 — no graph, no date: the copy still works
+        return None
+
+
+async def _share_response(src: Path, rel: str, request: Request, attachment: bool) -> Response:
+    """A share copy (app.services.share_copy): everything hidden removed.
+    Private, with its own ETag — the same URL serves different bodies to
+    different people, so no shared cache may hand one person's to another."""
+    from fastapi.responses import FileResponse
+    from app.services.share_copy import share_copy
+    try:
+        out = share_copy(src, rel, await _taken(rel))
+    except Exception as e:   # noqa: BLE001 — an unreadable file, ffmpeg refusing
+        raise HTTPException(status_code=415, detail=f"couldn't make a copy to share: {e}")
+    st = out.stat()
+    etag = f'"{int(st.st_mtime)}-{st.st_size}-share"'
+    headers = {"Cache-Control": "private, max-age=0, must-revalidate", "ETag": etag}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(out, headers=headers,
+                        filename=Path(rel).name if attachment else None,
+                        content_disposition_type="attachment" if attachment else "inline")
+
+
+def _original_response(full_path: Path, rel: str, request: Request, attachment: bool) -> Response:
+    """The real file — minus its GPS for someone who may not see exact spots."""
+    from fastapi.responses import FileResponse
+    if full_path.suffix.lower() in JPEG_EXTS and not can(request, "CAN_VIEW_EXACT_LOCATIONS"):
+        r = _jpeg_without_gps(full_path, request)
+        if attachment and r.status_code == 200:
+            r.headers["Content-Disposition"] = f'attachment; filename="{Path(rel).name}"'
+        return r
+    if attachment:
+        return FileResponse(full_path, filename=Path(rel).name, content_disposition_type="attachment")
+    return cached_file(full_path, request)
+
+
+@router.get("/download/original/{path:path}", dependencies=[require("CAN_DOWNLOAD_ORIGINALS")])
+async def download_original(path: str, request: Request):
+    """Download the original file, all its details intact (GPS aside, for
+    someone without exact locations — privacy beats "original")."""
+    r = _original_response(await _archive_file(path, request), path, request, attachment=True)
+    if r.status_code == 200:
+        await activity.record(request, "download_original", [path])
+    return r
+
+
+@router.get("/download/share/{path:path}", dependencies=[require("CAN_DOWNLOAD")])
+async def download_share(path: str, request: Request):
+    """Download a copy safe to pass on: upright, every hidden detail removed."""
+    r = await _share_response(await _archive_file(path, request), path, request, attachment=True)
+    if r.status_code == 200:
+        await activity.record(request, "download_share", [path])
+    return r
+
+
+@router.get("/{path:path}")
+async def serve_media(path: str, request: Request):
+    full_path = await _archive_file(path, request)
     # Prefer a browser-playable H.264 proxy if one exists. HEVC/ProRes originals
     # don't play in most browsers. Proxies live in a parallel /photos/__web tree
     # (mirroring the original's path) so archive scanners / extractors never see
@@ -229,4 +381,11 @@ async def serve_media(path: str, request: Request):
             full_path = proxy
         else:
             media_type = _playable_type(full_path)
+    # Viewing without CAN_DOWNLOAD_ORIGINALS shows a share copy, so saving
+    # what's on screen gives no more than "Download to share" would.
+    # Text files (transcripts and the like) are passed through as they are.
+    if full_path.suffix.lower() in IMAGE_EXTS | VIDEO_EXTS and not can(request, "CAN_DOWNLOAD_ORIGINALS"):
+        return await _share_response(full_path, path, request, attachment=False)
+    if full_path.suffix.lower() in JPEG_EXTS and not can(request, "CAN_VIEW_EXACT_LOCATIONS"):
+        return _jpeg_without_gps(full_path, request)
     return cached_file(full_path, request, media_type)

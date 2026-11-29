@@ -2,13 +2,13 @@ import re
 import uuid
 from pathlib import Path
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.db.neo4j import get_session
 from app.config import settings, with_v
 from app.log import logger
-from app.deps import is_admin_request
+from app.deps import is_admin_request, require
 
 
 def _ctx(request: Request) -> dict:
@@ -18,7 +18,29 @@ def _ctx(request: Request) -> dict:
     }
 
 
-router = APIRouter(tags=["heritage"])
+async def _in_scope(request: Request) -> None:
+    """Scrapbooks follow their owner (Stephen, 2026-11-29): one whose owner is
+    outside the viewer's scope doesn't exist for them (app.auth.scope)."""
+    from app.auth.scope import can_see_person, scope_people
+    if scope_people(request) is None:
+        return
+    pid = request.path_params.get("person_id")
+    if pid and not can_see_person(request, pid):
+        raise HTTPException(status_code=404, detail="Not found")
+    cid = request.path_params.get("collection_id")
+    if cid:
+        async with get_session() as session:
+            rec = await (await session.run(
+                """
+                MATCH (:Collection {id: $id})-[:PART_OF*0..]->(:Collection)-[:BELONGS_TO]->(p:Person)
+                RETURN collect(DISTINCT p.id) AS owners
+                """, id=cid)).single()
+        owners = rec["owners"] if rec else []
+        if not any(can_see_person(request, o) for o in owners):
+            raise HTTPException(status_code=404, detail="Collection not found")
+
+
+router = APIRouter(tags=["heritage"], dependencies=[Depends(_in_scope)])
 
 PHOTOS_ROOT = settings.photos_root
 
@@ -127,6 +149,9 @@ def _collection_record(rec: dict) -> dict:
         c["descendant_item_count"] = rec["descendant_item_count"]
     if "earliest" in rec:
         c["earliest"] = rec["earliest"]
+    # No cover chosen: its first item stands in, rather than a blank book.
+    if not c.get("cover_path") and rec.get("first_path"):
+        c["cover_path"] = rec["first_path"]
     return c
 
 
@@ -139,9 +164,49 @@ _VISIBLE = (
 )
 
 
+# ── Every scrapbook ────────────────────────────────────────────────────────────
+
+@router.get("/collections", dependencies=[require("CAN_VIEW_COLLECTIONS")])
+async def all_collections(request: Request,
+                          family: str = Query(default="all",
+                                              pattern="^(all|immediate|extended|marriage1|marriage)$")):
+    """Every top-level scrapbook the viewer may see, with its owner — the
+    /scrapbook page shelves them by person. Same rules as one person's list:
+    private ones only for the owner of the archive, and only owners in scope."""
+    from app.auth.scope import scope_people
+    priv_filter = "" if is_admin_request(request) else f"AND {_VISIBLE}"
+    async with get_session() as session:
+        rows = await (await session.run(
+            f"""
+            MATCH (c:Collection)-[:BELONGS_TO]->(p:Person)
+            WHERE NOT (c)-[:PART_OF]->(:Collection)
+              AND ($ids IS NULL OR p.id IN $ids)
+            {priv_filter}
+            OPTIONAL MATCH (c)<-[:PART_OF]-(kid:Collection)
+            WITH c, p, count(DISTINCT kid) AS child_count
+            OPTIONAL MATCH (c)<-[:PART_OF*0..]-(:Collection)-[:CONTAINS]->(dm:Media)
+            RETURN c, child_count, count(DISTINCT dm) AS descendant_item_count,
+                   min(dm.content_date) AS earliest, max(dm.content_date) AS latest, min(dm.path) AS first_path,
+                   p.id AS person_id, p.name AS person_name, p.known_as AS person_known_as,
+                   p.avatar AS person_avatar
+            ORDER BY earliest, c.name
+            """, ids=scope_people(request))).data()
+    out = []
+    for r in rows:
+        rec = _collection_record(r)
+        rec.update(latest=r["latest"], person_id=r["person_id"], person_name=r["person_name"],
+                   person_known_as=r["person_known_as"], person_avatar=r["person_avatar"])
+        out.append(rec)
+    # The page's family chips (same as the Family page): only owners in that
+    # part of the viewer's family.
+    from app.auth.scope import narrow_to_family
+    keep = await narrow_to_family(request, family, [r["person_id"] for r in out])
+    return out if keep is None else [r for r in out if r["person_id"] in keep]
+
+
 # ── Person collections ─────────────────────────────────────────────────────────
 
-@router.get("/people/{person_id}/collections")
+@router.get("/people/{person_id}/collections", dependencies=[require("CAN_VIEW_COLLECTIONS")])
 async def get_collections(person_id: str, request: Request):
     # Family viewers don't see collections the owner marked private, nor any
     # collection nested under a private one.
@@ -163,7 +228,7 @@ async def get_collections(person_id: str, request: Request):
             OPTIONAL MATCH (c)<-[:PART_OF*0..]-(:Collection)-[:CONTAINS]->(dm:Media)
             RETURN c, item_count, child_count,
                    count(DISTINCT dm) AS descendant_item_count,
-                   min(dm.content_date) AS earliest
+                   min(dm.content_date) AS earliest, min(dm.path) AS first_path
             // Chronological, by the earliest thing inside. A scrapbook reads as a
             // life in order, so alphabetical ("1st Grade" before "Holy Angels")
             // is actively wrong. Derived rather than a stored sort key so new
@@ -178,7 +243,7 @@ async def get_collections(person_id: str, request: Request):
         return [_collection_record(r) for r in records]
 
 
-@router.get("/people/{person_id}/items")
+@router.get("/people/{person_id}/items", dependencies=[require("CAN_VIEW_COLLECTIONS")])
 async def get_person_items(person_id: str):
     """Individual heritage items a person appears in, from collections they do
     NOT own (those are shown grouped). Each is its own scrapbook entry."""
@@ -201,7 +266,7 @@ async def get_person_items(person_id: str):
     return {"items": items, "total": len(items)}
 
 
-@router.post("/people/{person_id}/collections", status_code=201)
+@router.post("/people/{person_id}/collections", status_code=201, dependencies=[require("CAN_CREATE_COLLECTIONS")])
 async def create_collection(person_id: str, body: CollectionCreate, request: Request):
     cid = str(uuid.uuid4())
     async with get_session() as session:
@@ -245,7 +310,7 @@ async def create_collection(person_id: str, body: CollectionCreate, request: Req
 
 # ── Single collection ──────────────────────────────────────────────────────────
 
-@router.get("/collections/{collection_id}")
+@router.get("/collections/{collection_id}", dependencies=[require("CAN_VIEW_COLLECTIONS")])
 async def get_collection(collection_id: str, request: Request):
     async with get_session() as session:
         result = await session.run(
@@ -301,7 +366,7 @@ async def get_collection(collection_id: str, request: Request):
             OPTIONAL MATCH (c)<-[:PART_OF*0..]-(:Collection)-[:CONTAINS]->(dm:Media)
             RETURN c, item_count, child_count,
                    count(DISTINCT dm) AS descendant_item_count,
-                   min(dm.content_date) AS earliest
+                   min(dm.content_date) AS earliest, min(dm.path) AS first_path
             ORDER BY earliest, c.name
             """,
             id=collection_id,
@@ -312,7 +377,7 @@ async def get_collection(collection_id: str, request: Request):
         return data
 
 
-@router.patch("/collections/{collection_id}")
+@router.patch("/collections/{collection_id}", dependencies=[require("CAN_EDIT_COLLECTIONS")])
 async def update_collection(collection_id: str, body: CollectionUpdate, request: Request):
     async with get_session() as session:
         result = await session.run(
@@ -383,7 +448,7 @@ async def update_collection(collection_id: str, body: CollectionUpdate, request:
     return {"ok": True}
 
 
-@router.get("/collections/{collection_id}/items")
+@router.get("/collections/{collection_id}/items", dependencies=[require("CAN_VIEW_COLLECTIONS")])
 async def get_collection_items(collection_id: str, request: Request):
     async with get_session() as session:
         result = await session.run(

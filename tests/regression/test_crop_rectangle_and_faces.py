@@ -68,21 +68,83 @@ class TestTheRectangleIsWhatWasDrawn:
         assert stored_rect((0, 0, 100, 200), 3024, 4032, 6) == (0, 2924, 200, 100)
 
 
-class TestItIsDestructive:
-    """No copy is kept. Worth a test, because the opposite was true for an
-    afternoon and a reader of this file could reasonably assume it still is."""
+class TestTheOriginalIsKept:
+    """A crop keeps the original — once. This class used to assert the
+    opposite ("no copy is kept"); Stephen reversed that on 2026-11-29: every
+    change must be undoable before family can edit, and one original per
+    edited photograph (not one per edit) is affordable."""
 
-    def test_no_original_is_squirrelled_away(self, tmp_path):
+    def _photo(self, tmp_path):
         photos = tmp_path / "photos"
         (photos / "archive").mkdir(parents=True)
         write_jpeg(photos / "archive" / "p.jpg")
+        (photos / "archive" / "p.jpg.faces.json").write_text(json.dumps(
+            {"faces": [{"face_index": 0, "bbox": [150, 100, 200, 150]},
+                       {"face_index": 1, "bbox": [5, 5, 40, 40]}]}))
+        return photos
 
-        result = crop_media(photos, "archive/p.jpg", RECT)
+    def test_the_first_crop_keeps_the_original_and_its_faces(self, tmp_path):
+        photos = self._photo(tmp_path)
+        crop_media(photos, "archive/p.jpg", RECT)
+        with Image.open(photos / "originals" / "p.jpg") as im:
+            assert im.size == (640, 480)
+        kept = json.loads((photos / "originals" / "p.jpg.faces.json").read_text())
+        assert len(kept["faces"]) == 2          # including the one the crop dropped
 
-        assert "original" not in result
+    def test_a_second_crop_does_not_replace_the_original(self, tmp_path):
+        photos = self._photo(tmp_path)
+        crop_media(photos, "archive/p.jpg", RECT)
+        crop_media(photos, "archive/p.jpg", (10, 10, 200, 150))
+        with Image.open(photos / "originals" / "p.jpg") as im:
+            assert im.size == (640, 480)
+
+    def test_a_refused_crop_keeps_nothing(self, tmp_path):
+        photos = self._photo(tmp_path)
+        with pytest.raises(ValueError):
+            crop_media(photos, "archive/p.jpg", (0, 0, 640, 480))
         assert not (photos / "originals").exists()
+
+    def test_back_to_original_undoes_every_crop(self, tmp_path):
+        from app.services.restore import back_to_original
+        photos = self._photo(tmp_path)
+        (photos / "archive" / "p.jpg.json").write_text(json.dumps(
+            {"metadata": {"media": {"dimensions": {"width": 640, "height": 480}},
+                          "location": {"primary": {"latitude": 1.0}}}}))
+        crop_media(photos, "archive/p.jpg", RECT)
+        crop_media(photos, "archive/p.jpg", (10, 10, 200, 150))
+
+        result = back_to_original(photos, "archive/p.jpg")
+
+        assert (result["width"], result["height"]) == (640, 480)
         with Image.open(photos / "archive" / "p.jpg") as im:
-            assert im.size == (320, 240)
+            assert im.size == (640, 480)
+        faces = json.loads((photos / "archive" / "p.jpg.faces.json").read_text())["faces"]
+        assert [f["bbox"] for f in faces] == [[150, 100, 200, 150], [5, 5, 40, 40]]
+        meta = json.loads((photos / "archive" / "p.jpg.json").read_text())["metadata"]
+        assert meta["media"]["dimensions"] == {"width": 640, "height": 480}
+        assert meta["location"]["primary"]["latitude"] == 1.0   # later edits survive
+
+    def test_an_older_original_without_kept_faces_scales_them_back(self, tmp_path):
+        """Restorations before 2026-11-29 kept the pixels but not the boxes."""
+        from app.services.restore import back_to_original
+        photos = tmp_path / "photos"
+        (photos / "archive").mkdir(parents=True)
+        (photos / "originals").mkdir()
+        write_jpeg(photos / "originals" / "p.jpg")                  # 640x480
+        Image.new("RGB", (320, 240)).save(photos / "archive" / "p.jpg", "JPEG")
+        (photos / "archive" / "p.jpg.faces.json").write_text(json.dumps(
+            {"faces": [{"bbox": [10, 20, 30, 40]}]}))
+        back_to_original(photos, "archive/p.jpg")
+        faces = json.loads((photos / "archive" / "p.jpg.faces.json").read_text())["faces"]
+        assert faces[0]["bbox"] == [20, 40, 60, 80]
+
+    def test_no_original_no_going_back(self, tmp_path):
+        from app.services.restore import back_to_original
+        photos = tmp_path / "photos"
+        (photos / "archive").mkdir(parents=True)
+        write_jpeg(photos / "archive" / "p.jpg")
+        with pytest.raises(FileNotFoundError):
+            back_to_original(photos, "archive/p.jpg")
 
 
 class TestFaces:
@@ -212,3 +274,56 @@ class TestRefusals:
     def test_a_missing_file_says_so(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             crop_media(tmp_path, "nope.jpg", RECT)
+
+
+class TestAfterGoingBack:
+    """regression(2026-11-29): after rotate + back-to-original the face
+    thumbnails stayed sideways, and the 👁 'edited' marker stayed although the
+    photo was the original again."""
+
+    def _rotated_with_original(self, tmp_path):
+        photos = tmp_path / "photos"
+        (photos / "archive").mkdir(parents=True)
+        (photos / "originals").mkdir()
+        write_jpeg(photos / "originals" / "p.jpg")                       # 640x480 upright
+        Image.open(photos / "originals" / "p.jpg").transpose(Image.Transpose.ROTATE_270).save(
+            photos / "archive" / "p.jpg", "JPEG")                          # the rotated edit
+        thumb = photos / "__faces" / "crops" / "p.jpg_face0.jpg"
+        thumb.parent.mkdir(parents=True)
+        Image.new("RGB", (60, 40)).save(thumb, "JPEG")                    # sideways thumb
+        faces = {"faces": [{"face_index": 0, "bbox": [100, 50, 140, 110], "crop_path": str(thumb)}]}
+        (photos / "originals" / "p.jpg.faces.json").write_text(json.dumps(faces))
+        (photos / "archive" / "p.jpg.faces.json").write_text(json.dumps(faces))
+        return photos, thumb
+
+    def test_face_thumbnails_are_recut_from_the_restored_picture(self, tmp_path):
+        from app.services.restore import back_to_original
+        photos, thumb = self._rotated_with_original(tmp_path)
+        back_to_original(photos, "archive/p.jpg")
+        with Image.open(thumb) as im:
+            assert im.size == (40, 60)               # the box's shape, upright again
+
+    def test_the_kept_original_goes_once_the_photo_is_it(self, tmp_path):
+        from app.services.restore import back_to_original
+        photos, _ = self._rotated_with_original(tmp_path)
+        result = back_to_original(photos, "archive/p.jpg")
+        assert result["original_removed"] is True
+        assert not (photos / "originals" / "p.jpg").exists()
+        assert not (photos / "originals" / "p.jpg.faces.json").exists()
+
+    def test_nothing_is_removed_if_the_files_somehow_differ(self, tmp_path, monkeypatch):
+        import filecmp
+        from app.services.restore import back_to_original
+        photos, _ = self._rotated_with_original(tmp_path)
+        monkeypatch.setattr(filecmp, "cmp", lambda *a, **k: False)
+        assert back_to_original(photos, "archive/p.jpg")["original_removed"] is False
+        assert (photos / "originals" / "p.jpg").exists()
+
+    def test_a_thumbnail_path_outside_the_archive_is_never_written(self, tmp_path):
+        from app.services.restore import back_to_original
+        photos, _ = self._rotated_with_original(tmp_path)
+        outside = tmp_path / "elsewhere.jpg"
+        faces = {"faces": [{"face_index": 0, "bbox": [100, 50, 140, 110], "crop_path": str(outside)}]}
+        (photos / "originals" / "p.jpg.faces.json").write_text(json.dumps(faces))
+        assert back_to_original(photos, "archive/p.jpg")["faces_recut"] == 0
+        assert not outside.exists()

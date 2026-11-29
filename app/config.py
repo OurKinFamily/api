@@ -10,6 +10,12 @@ class Settings(BaseSettings):
     # Root of the photos volume — change this if the drive moves
     photos_root: Path = Path("/photos")
 
+    # Users database (MariaDB) — accounts, sessions, invites, permissions.
+    # mysql://user:password@host:port/database. Unset = sign-in disabled.
+    users_db_url: str | None = None
+    # Where links in emails point (invites, password resets).
+    app_base_url: str = "http://localhost:5173"
+
     class Config:
         env_file = ".env"
 

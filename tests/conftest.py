@@ -5,9 +5,18 @@ so tests say it out loud: every test runs as an admin unless it changes
 DEV_USER_EMAIL itself. Before, they silently ran as the owner because the
 fallback was hardcoded — which is exactly the default that was removed.
 """
-import pytest
+import os
+import tempfile
 
-from app.deps import ADMIN_EMAILS
+# Before anything imports app.log: tests make real requests, and the request
+# log would otherwise write them into logs/api.jsonl — the file Grafana's
+# Edits Feed and Errors dashboards read. A test's fake 404s and "face.assigned"
+# events have no business in the family's history.
+os.environ.setdefault("OURKIN_LOG_DIR", tempfile.mkdtemp(prefix="ourkin-test-logs-"))
+
+import pytest  # noqa: E402
+
+from app.deps import ADMIN_EMAILS  # noqa: E402
 
 
 @pytest.fixture(autouse=True)

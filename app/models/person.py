@@ -21,7 +21,7 @@ class Person(BaseModel):
     known_as: Optional[str] = None
     maiden_name: Optional[str] = None
     former_names: Optional[list[str]] = None
-    gender: Optional[str] = None
+    sex: Optional[str] = None
     birth_date: Optional[str] = None
     birth_date_precision: Optional[str] = None
     birth_place: Optional[str] = None

@@ -1,14 +1,15 @@
 """Cropping a photograph.
 
-Destructive, deliberately. Rotation is reversible — four quarter-turns and the
-file is bit-for-bit where it started — but a crop throws pixels away and there
-is no copy kept. An earlier version preserved the uncropped file under
-originals/, and that was dropped: at 1.3TB the archive cannot carry a second
-copy of everything anybody trims, and a store of originals nobody intends to
-restore from is just a slow leak.
+Rotation is reversible — four quarter-turns and the file is bit-for-bit where
+it started — but a crop throws pixels away. So the first crop keeps the
+original under originals/ (app.services.restore.preserve_original), with its
+face boxes; later crops of the same photograph keep nothing more. "Back to
+original" (restore.back_to_original) undoes every crop at once.
 
-What this means for a caller: check the rectangle before sending it. There is
-no undo.
+History: crops once kept nothing ("at 1.3TB the archive cannot carry a second
+copy of everything anybody trims"). Reversed 2026-11-29 — one original per
+edited photograph, not one per edit, is small, and every change must be
+undoable before family can edit.
 
 JPEGs are cropped with jpegtran, which rearranges DCT blocks rather than
 decoding and re-encoding. The catch is that it can only cut on the MCU grid, so
@@ -212,6 +213,17 @@ def _crop_with_pillow(path: Path, rect) -> None:
         im.save(path, **params)
 
 
+def _check_rect(rect, width: int, height: int, angle: float) -> None:
+    """Refuse a crop that would be refused anyway, before an original is kept
+    for a crop that never happens. Straightening changes the frame, so the
+    full checks wait for that; this catches the obvious cases."""
+    x, y, w, h = (int(round(v)) for v in rect)
+    if w < MIN_SIDE or h < MIN_SIDE:
+        raise ValueError(f"crop must be at least {MIN_SIDE}x{MIN_SIDE}")
+    if not angle and (max(0, x), max(0, y), min(w, width - x), min(h, height - y)) == (0, 0, width, height):
+        raise ValueError("crop matches the whole photograph")
+
+
 def crop_media(
     photos_root: Path,
     rel_path: str,
@@ -239,6 +251,11 @@ def crop_media(
     from PIL import Image, ImageOps
     with Image.open(src) as im:
         old_w, old_h = ImageOps.exif_transpose(im).size
+    _check_rect(rect, old_w, old_h, angle)
+
+    # Before a single byte changes: keep the original (first crop only).
+    from app.services.restore import preserve_original
+    preserve_original(photos_root, rel_path)
 
     was_w, was_h = old_w, old_h
     straightened = None
@@ -300,7 +317,7 @@ def crop_media(
         )[:2]
     actual_x, actual_y = max(0, actual_x), max(0, actual_y)
 
-    touched = {"lossless": lossless, "faces_kept": 0, "faces_dropped": 0}
+    touched = {"lossless": lossless, "faces_kept": 0, "faces_dropped": 0, "dropped_indexes": []}
 
     faces_file = Path(str(src) + ".faces.json")
     if faces_file.exists():
@@ -316,6 +333,8 @@ def crop_media(
                 moved = crop_bbox(box, actual_x, actual_y, new_w, new_h)
                 if moved is None:
                     touched["faces_dropped"] += 1
+                    if face.get("face_index") is not None:
+                        touched["dropped_indexes"].append(face["face_index"])
                     continue
                 face["bbox"] = moved
                 kept.append(face)

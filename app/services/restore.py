@@ -171,13 +171,153 @@ def preserve_original(photos_root: Path, rel_path: str) -> str:
 
     Never overwrites: restore a photograph twice and the copy kept is the one
     that came off the scanner, not the first restoration.
+
+    Since 2026-11-29 crop and tone keep one too (Stephen: "we don't need to
+    back up every change, just the original"), and the face boxes are kept
+    beside it — a crop moves and drops faces, a restoration rescales them, and
+    back_to_original needs the boxes that matched these pixels.
     """
     src = photos_root / rel_path
-    dst = photos_root / ORIGINALS_DIR / rel_path.removeprefix("archive/")
+    dst = original_path(photos_root, rel_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not dst.exists():
         shutil.copy2(src, dst)
+        faces = Path(str(src) + ".faces.json")
+        if faces.exists():
+            shutil.copy2(faces, Path(str(dst) + ".faces.json"))
     return str(dst.relative_to(photos_root))
+
+
+def kept_tags_path(photos_root: Path, rel_path: str) -> Path:
+    """Tags a crop took off (the face went out of frame), kept beside the
+    original so going back can put them on again."""
+    return Path(str(original_path(photos_root, rel_path)) + ".tags.json")
+
+
+def keep_tags(photos_root: Path, rel_path: str, tags: list[dict]) -> None:
+    """Add TAGS to the kept list (a later crop may take off more)."""
+    import json
+    if not tags:
+        return
+    path = kept_tags_path(photos_root, rel_path)
+    have = json.loads(path.read_text()) if path.exists() else []
+    seen = {(t["person_id"], t["props"].get("face_index")) for t in have}
+    have += [t for t in tags if (t["person_id"], t["props"].get("face_index")) not in seen]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(have, indent=2, default=str))
+
+
+def take_kept_tags(photos_root: Path, rel_path: str) -> list[dict]:
+    import json
+    path = kept_tags_path(photos_root, rel_path)
+    return json.loads(path.read_text()) if path.exists() else []
+
+
+def original_path(photos_root: Path, rel_path: str) -> Path:
+    """Where a photograph's original is kept: originals/ mirroring the archive."""
+    return photos_root / ORIGINALS_DIR / rel_path.removeprefix("archive/")
+
+
+def back_to_original(photos_root: Path, rel_path: str, *, thumbs_root=None, cache_roots=None) -> dict:
+    """Put the kept original back — undoing every crop, tone and restoration.
+
+    The pixels, the face boxes that match them, the face thumbnails, and the
+    dimensions in the sidecar go back. Nothing else in the sidecar is touched,
+    so a place or caption set since survives.
+
+    Then the kept copy is removed — once the restored file is confirmed
+    identical to it. The photograph IS the original again, so keeping a copy
+    would only leave the viewer saying "this has been edited" when it hasn't;
+    the next edit keeps a fresh one.
+
+    Face boxes come from the copy kept beside the original. Originals kept
+    before that copy existed (restorations and tone changes before
+    2026-11-29) never moved faces except by scaling, so the current boxes are
+    scaled back instead.
+    """
+    from PIL import Image, ImageOps
+
+    from app.services.rotate import clear_derived_caches
+
+    src = photos_root / rel_path
+    orig = original_path(photos_root, rel_path)
+    if not orig.is_file():
+        raise FileNotFoundError("no original kept for this photograph")
+    with Image.open(src) as im:
+        cur_w, cur_h = ImageOps.exif_transpose(im).size
+    with Image.open(orig) as im:
+        w, h = ImageOps.exif_transpose(im).size
+
+    # copy2 brings back the original's own modification time too — for a
+    # photograph with no EXIF date, the file's date is the only one it has.
+    shutil.copy2(orig, src)
+    kept_faces = Path(str(orig) + ".faces.json")
+    if kept_faces.exists():
+        shutil.copy2(kept_faces, Path(str(src) + ".faces.json"))
+    else:
+        _rescale_faces(src, w / cur_w, h / cur_h)
+    _update_sidecar(src, w, h)
+    recut = _recut_face_thumbs(photos_root, src)
+    clear_derived_caches(rel_path, thumbs_root, cache_roots)
+    try:
+        version = int(src.stat().st_mtime)
+    except OSError:
+        version = 0
+    removed = _forget_original(orig, src)
+    return {"width": w, "height": h, "version": version,
+            "faces_recut": recut, "original_removed": removed}
+
+
+def _recut_face_thumbs(photos_root: Path, src: Path) -> int:
+    """Cut every face thumbnail again from the restored picture.
+
+    A rotation turns the thumbnails along with the photo; putting the
+    original back didn't turn them back. Re-cutting from the restored pixels
+    makes them match whatever happened in between. Thumbnails are the face
+    box exactly (no margin), as the face pipeline cuts them.
+    """
+    import json
+
+    from PIL import Image, ImageOps
+
+    faces_file = Path(str(src) + ".faces.json")
+    if not faces_file.exists():
+        return 0
+    try:
+        faces = json.loads(faces_file.read_text()).get("faces", [])
+    except (json.JSONDecodeError, OSError):
+        return 0
+    root = photos_root.resolve()
+    done = 0
+    with Image.open(src) as im:
+        upright = ImageOps.exif_transpose(im).convert("RGB")
+        for face in faces:
+            box, cp = face.get("bbox"), face.get("crop_path")
+            if not box or len(box) < 4 or not cp:
+                continue
+            out = (Path(cp) if Path(cp).is_absolute() else photos_root / cp).resolve()
+            if not out.is_relative_to(root):
+                continue                     # never write outside the archive
+            x1, y1, x2, y2 = (int(round(v)) for v in box[:4])
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(upright.width, x2), min(upright.height, y2)
+            if x2 - x1 < 2 or y2 - y1 < 2:
+                continue
+            out.parent.mkdir(parents=True, exist_ok=True)
+            upright.crop((x1, y1, x2, y2)).save(out, "JPEG", quality=92)
+            done += 1
+    return done
+
+
+def _forget_original(orig: Path, src: Path) -> bool:
+    """Remove the kept original (and its face boxes) once SRC is byte-for-byte
+    the same file. If they differ, something went wrong — keep everything."""
+    import filecmp
+    if not filecmp.cmp(orig, src, shallow=False):
+        return False
+    orig.unlink()
+    Path(str(orig) + ".faces.json").unlink(missing_ok=True)
+    return True
 
 
 def _rescale_faces(src: Path, scale_x: float, scale_y: float) -> int:
