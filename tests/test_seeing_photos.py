@@ -223,3 +223,24 @@ async def test_map_pins_are_blurred_without_exact_locations(monkeypatch, module,
 async def test_the_familys_named_places_need_exact_locations(monkeypatch):
     _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
     assert (await _get("/gallery/place-shortcuts")).status_code == 403
+
+
+async def test_the_original_jpeg_loses_its_gps_without_exact_locations(monkeypatch, tmp_path):
+    import io
+    from PIL import Image
+    monkeypatch.setattr(settings, "photos_root", tmp_path)
+    img, exif, buf = Image.new("RGB", (8, 8)), Image.Exif(), io.BytesIO()
+    exif.get_ifd(0x8825).update({1: "N", 2: (42.0, 48.0, 58.0)})
+    img.save(buf, "JPEG", exif=exif)
+    (tmp_path / "archive").mkdir()
+    (tmp_path / "archive" / "a.jpg").write_bytes(buf.getvalue())
+
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    r = await _get("/media/archive/a.jpg")
+    assert r.status_code == 200 and r.headers["etag"].endswith('-nogps"')
+    assert "private" in r.headers["cache-control"]
+    assert not Image.open(io.BytesIO(r.content)).getexif().get_ifd(0x8825)
+
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_EXACT_LOCATIONS": "all"})
+    r = await _get("/media/archive/a.jpg")
+    assert r.content == buf.getvalue()
