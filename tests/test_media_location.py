@@ -47,7 +47,10 @@ def _session(found=True):
 
         def _run(*args, **kwargs):
             r = AsyncMock()
-            r.single.return_value = {"path": "x"} if found else None
+            # "v" answers the change log's read of the current value; the same
+            # value before and after means nothing is recorded, so these tests
+            # stay about the edit itself (the log has its own tests).
+            r.single.return_value = {"path": "x", "v": {"same": True}} if found else None
             return r
 
         session.run.side_effect = _run

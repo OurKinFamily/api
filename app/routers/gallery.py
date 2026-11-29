@@ -20,6 +20,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Upload
 from pydantic import BaseModel, field_validator
 from app.config import settings, with_v
 from app.deps import can, require
+from app.services import changes as history
 from app.db.neo4j import get_session
 from app.log import logger
 from app.services import upload as upload_svc
@@ -413,8 +414,10 @@ class RedateBody(BaseModel):
 @router.patch("/media")
 async def redate_media(request: Request, path: str = Query(...), body: RedateBody = ...):
     """Soft redate: overwrite Media.timestamp with a human-curated value,
-    capturing the original on first edit. EXIF + sidecar untouched."""
+    capturing the original on first edit. EXIF + sidecar untouched.
+    Recorded in the change log (app.services.changes) — or not made at all."""
     async with get_session() as session:
+        before = await history.read(session, path, "date")
         result = await session.run(
             """
             MATCH (m:Media {path: $path})
@@ -434,6 +437,9 @@ async def redate_media(request: Request, path: str = Query(...), body: RedateBod
         rec = await result.single()
         if not rec:
             raise HTTPException(404, "Media not found")
+        after = await history.read(session, path, "date")
+        if not await history.record_or_put_back(request, session, "date", path, before, after):
+            raise history.NOT_RECORDED
     media = rec["media"]
     logger.bind(
         event="media.redated",
@@ -568,9 +574,13 @@ async def set_media_location(request: Request, path: str = Query(...), body: Loc
     if not full_path.exists():
         raise HTTPException(404, "Media file not found")
     async with get_session() as session:
+        before = await history.read(session, path, "place")
         res = await _apply_location(session, path, body.latitude, body.longitude, body.place_name)
-    if not res["ok"]:
-        raise HTTPException(404, "Media node not found")
+        if not res["ok"]:
+            raise HTTPException(404, "Media node not found")
+        after = await history.read(session, path, "place")
+        if not await history.record_or_put_back(request, session, "place", path, before, after):
+            raise history.NOT_RECORDED
 
     logger.bind(
         event="media.located",
@@ -655,7 +665,13 @@ async def bulk_set_location(request: Request, body: BulkLocationBody):
     results = []
     async with get_session() as session:
         for p in body.paths:
-            results.append(await _apply_location(session, p, body.latitude, body.longitude, body.place_name))
+            before = await history.read(session, p, "place")
+            res = await _apply_location(session, p, body.latitude, body.longitude, body.place_name)
+            if res["ok"]:
+                after = await history.read(session, p, "place")
+                if not await history.record_or_put_back(request, session, "place", p, before, after, bulk_id):
+                    res = {"path": p, "ok": False, "error": "history not saved, so not changed"}
+            results.append(res)
     ok = [r for r in results if r["ok"]]
     logger.bind(
         event="media.located_bulk",
@@ -666,7 +682,7 @@ async def bulk_set_location(request: Request, body: BulkLocationBody):
         by=getattr(request.state, "user_email", None),
         request_id=getattr(request.state, "request_id", None),
     ).info("media located (bulk)")
-    return {"updated": len(ok), "requested": len(body.paths), "results": results}
+    return {"updated": len(ok), "requested": len(body.paths), "results": results, "batch_id": bulk_id}
 
 
 async def _apply_redate(session, path: str, timestamp: str, precision: str) -> bool:
@@ -696,7 +712,11 @@ async def bulk_redate(request: Request, body: BulkRedateBody):
     results = []
     async with get_session() as session:
         for p in body.paths:
+            before = await history.read(session, p, "date")
             ok = await _apply_redate(session, p, body.timestamp, body.precision)
+            if ok:
+                after = await history.read(session, p, "date")
+                ok = await history.record_or_put_back(request, session, "date", p, before, after, bulk_id)
             results.append({"path": p, "ok": ok})
     ok = [r for r in results if r["ok"]]
     logger.bind(
@@ -708,7 +728,7 @@ async def bulk_redate(request: Request, body: BulkRedateBody):
         by=getattr(request.state, "user_email", None),
         request_id=getattr(request.state, "request_id", None),
     ).info("media redated (bulk)")
-    return {"updated": len(ok), "requested": len(body.paths), "results": results}
+    return {"updated": len(ok), "requested": len(body.paths), "results": results, "batch_id": bulk_id}
 
 
 # The family's named places (homes among them), with exact coordinates — for
@@ -901,6 +921,7 @@ async def set_media_description(
     """
     text = (body.description or "").strip() or None
     async with get_session() as session:
+        before = await history.read(session, path, "caption")
         result = await session.run(
             "MATCH (m:Media {path: $path}) SET m.description = $text "
             "RETURN m.path AS path",
@@ -908,6 +929,9 @@ async def set_media_description(
         )
         if not await result.single():
             raise HTTPException(404, "Media not found")
+        after = await history.read(session, path, "caption")
+        if not await history.record_or_put_back(request, session, "caption", path, before, after):
+            raise history.NOT_RECORDED
 
     logger.bind(
         event="media.described",

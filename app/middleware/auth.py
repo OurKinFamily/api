@@ -11,6 +11,8 @@ members and a read-write one for the owner. So: every mutating request
 got through Cloudflare. A single fail-closed chokepoint means a new write
 endpoint is locked down by default — no per-route dependency to remember.
 """
+import re
+
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -43,11 +45,19 @@ def _public_write(path: str) -> bool:
 ENTITLED_WRITES = {
     ("PUT", "/me/favorites"), ("DELETE", "/me/favorites"),        # CAN_FAVORITE
 }
+# Same promise, for paths that carry an id: POST /changes/<id>/undo and
+# /changes/batch/<id>/undo check CAN_UNDO_OWN_CHANGES / CAN_UNDO_ANY_CHANGE.
+ENTITLED_WRITE_PATTERNS = (
+    ("POST", re.compile(r"^/changes/(\d+|batch/[0-9a-f]{12})/undo$")),
+)
 
 
 def _entitled_write(request: Request) -> bool:
-    return (current_user(request) is not None
-            and (request.method, request.url.path.removeprefix("/api")) in ENTITLED_WRITES)
+    if current_user(request) is None:
+        return False
+    method, path = request.method, request.url.path.removeprefix("/api")
+    return ((method, path) in ENTITLED_WRITES
+            or any(m == method and rx.match(path) for m, rx in ENTITLED_WRITE_PATTERNS))
 
 
 # Write endpoints open to anyone in GALLERY_EMAILS, not just the owner —
