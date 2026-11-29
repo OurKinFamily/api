@@ -157,6 +157,11 @@ async def serve_thumb(path: str, request: Request):
         raise HTTPException(status_code=403, detail="Forbidden")
     if thumb.exists():
         return cached_file(thumb, request, "image/webp")
+    # A thumbnail cut on the fly earlier (see fallback 2) — served before
+    # looking for the source, which may since have moved (to the trash).
+    made = (THUMB_FALLBACK_ROOT / (thumb_path + ".webp")).resolve()
+    if made.is_relative_to(THUMB_FALLBACK_ROOT.resolve()) and made.exists():
+        return cached_file(made, request, "image/webp")
 
     # Resolve source under photos_root. Archive paths arrive with the
     # "archive/" prefix stripped (gallery convention); other trees like
@@ -164,6 +169,9 @@ async def serve_thumb(path: str, request: Request):
     candidates = [settings.photos_root / path]
     if not path.startswith("archive/"):
         candidates.append(settings.photos_root / "archive" / path)
+    # A deleted photo's file waits in trash/<its path> (Admin → Trash lists
+    # it, and needs its thumbnail).
+    candidates.append(settings.photos_root / "trash" / ("archive/" + thumb_path))
     src = next((c.resolve() for c in candidates if c.exists()), None)
     if src is not None:
         try:

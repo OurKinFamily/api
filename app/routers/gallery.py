@@ -864,7 +864,7 @@ async def geocode(
     return out[:8]
 
 
-@router.post("/media/rotate")
+@router.post("/media/rotate", dependencies=[require("CAN_ROTATE")])
 async def rotate_media_endpoint(
     request: Request,
     path: str = Query(...),
@@ -1077,7 +1077,7 @@ async def _repairable(session, path: str) -> dict:
     return {"ok": True, "reason": None}
 
 
-@router.post("/media/restore")
+@router.post("/media/restore", dependencies=[require("CAN_REPAIR_PHOTOS")])
 async def restore_preview(request: Request, path: str = Query(...)):
     """Restore a photograph — to a PREVIEW, leaving the original alone.
 
@@ -1112,7 +1112,7 @@ async def restore_preview(request: Request, path: str = Query(...)):
     return {**result, "preview_url": with_v(f"/api/media/{result['preview']}")}
 
 
-@router.delete("/media/restore", status_code=204)
+@router.delete("/media/restore", status_code=204, dependencies=[require("CAN_REPAIR_PHOTOS")])
 async def restore_discard(path: str = Query(...)):
     """Throw the preview away. The photograph was never touched."""
     from app.services.restore import discard_preview
@@ -1120,7 +1120,7 @@ async def restore_discard(path: str = Query(...)):
     discard_preview(settings.photos_root, path)
 
 
-@router.post("/media/restore/apply")
+@router.post("/media/restore/apply", dependencies=[require("CAN_REPAIR_PHOTOS")])
 async def restore_apply(request: Request, path: str = Query(...)):
     """Accept the restoration, replacing the original.
 
@@ -1168,7 +1168,7 @@ async def restore_apply(request: Request, path: str = Query(...)):
     return result
 
 
-@router.post("/media/tone")
+@router.post("/media/tone", dependencies=[require("CAN_ADJUST_TONE")])
 async def adjust_tone(
     request: Request,
     path: str = Query(...),
@@ -1222,7 +1222,7 @@ async def adjust_tone(
     return result
 
 
-@router.post("/media/crop")
+@router.post("/media/crop", dependencies=[require("CAN_CROP")])
 async def crop_media_endpoint(
     request: Request,
     path: str = Query(...),
