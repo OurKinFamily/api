@@ -287,3 +287,21 @@ def test_seeing_hidden_photos_needs_its_flag():
     from app.routers.gallery import _may_see_hidden
     assert not _may_see_hidden(_Req({"email": "b@example.com", "grants": {"everything"}, "entitlements": {"CAN_VIEW_PHOTOS": "all"}}))
     assert _may_see_hidden(_Req({"email": "b@example.com", "grants": {"everything"}, "entitlements": {"CAN_VIEW_HIDDEN_PHOTOS": "all"}}))
+
+
+async def test_a_heritage_label_is_undone_like_any_other_change(world, monkeypatch):
+    world.graph[(PATH, "heritage")] = {"heritage": False}
+    cid = world._insert(PATH, "heritage", {"heritage": False}, {"heritage": True},
+                        "u-bob", None, None, None)
+    world.graph[(PATH, "heritage")] = {"heritage": True}
+    _as(monkeypatch, "u-bob", {"CAN_UNDO_OWN_CHANGES": None})
+    assert (await _post(f"/changes/{cid}/undo")).status_code == 200
+    assert world.graph[(PATH, "heritage")] == {"heritage": False}
+
+
+def test_the_heritage_field_sets_and_removes_the_label():
+    from app.services import changes
+    assert "heritage" in changes.FIELDS
+    assert "m:Heritage" in changes._READ["heritage"]
+    q = changes._APPLY["heritage"]
+    assert "SET m:Heritage" in q and "REMOVE m:Heritage" in q
