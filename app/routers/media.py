@@ -52,7 +52,7 @@ THUMBS_ROOT = settings.photos_root / "__thumbs"
 MEDIUM_ROOT = Path("/tmp/medium")
 MEDIUM_MAX  = 1600  # longest edge in px
 THUMB_FALLBACK_ROOT = Path("/tmp/thumbs")
-THUMB_MAX = 400  # longest edge in px (matches mpp thumbnail size)
+THUMB_MAX = 600  # longest edge in px — matches workshop gen_thumbs.py, which pre-builds __thumbs
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".tif", ".tiff", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi"}
 
