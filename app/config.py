@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     # Users database (MariaDB) — accounts, sessions, invites, permissions.
     # mysql://user:password@host:port/database. Unset = sign-in disabled.
     users_db_url: str | None = None
+    # Deployed stacks set this: without the users DB the api would fall back
+    # to the open pre-sessions mode, so it refuses to start instead.
+    require_own_auth: bool = False
     # Where links in emails point (invites, password resets).
     app_base_url: str = "http://localhost:5173"
 

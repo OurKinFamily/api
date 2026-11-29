@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from app.config import settings
 from app.db.neo4j import init_driver, close_driver
 from app.log import logger
 from app.middleware.auth import AuthMiddleware
@@ -10,8 +11,16 @@ from app.routers import people, media, jobs, gallery, faces, admin, places, grou
 
 
 @asynccontextmanager
+def check_own_auth() -> None:
+    """With Cloudflare Access gone, the users DB is the only lock. A deployed
+    stack (REQUIRE_OWN_AUTH=1) without it must not start in the open mode."""
+    if settings.require_own_auth and not settings.users_db_url:
+        raise RuntimeError("REQUIRE_OWN_AUTH is set but USERS_DB_URL is not — refusing to start open.")
+
+
 async def lifespan(app: FastAPI):
     logger.info("api.starting")
+    check_own_auth()
     await init_driver()
     logger.info("api.ready")
     yield
