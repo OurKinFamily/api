@@ -224,7 +224,14 @@ WHERE r.face_index IS NOT NULL
 // 2,948 faces, almost none of them him. Unassigning would have been a lie
 // (he is in those pictures); this keeps the fact and drops the evidence.
 RETURN p.name AS pname, p.birth_date AS dob,
-       m.path AS pp, r.face_index AS fi, m.timestamp AS ts
+// Heritage documents carry content_date, not timestamp -- the document
+// importer never sets one. The brain buckets faces by age, so every
+// document face landed in a single "undated" bucket: Myrtle Schwager
+// Frederick at 21 and at 90 were averaged into one centroid, giving a
+// radius of 0.23 around a face that never existed. Her birth date is
+// known; only the photograph's year was missing.
+       m.path AS pp, r.face_index AS fi,
+       coalesce(m.timestamp, m.content_date) AS ts
 """
 
 

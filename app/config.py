@@ -17,14 +17,59 @@ class Settings(BaseSettings):
 settings = Settings()
 
 
-# Browser cache-bust token for /api/media/* URLs. Bump in lockstep with the
-# frontend constant in app/src/lib/media.js after regenerating thumbs/medium.
-MEDIA_VERSION = 1
+# Fallback cache-bust token, used only when a URL's file cannot be found on
+# disk. Bump in lockstep with the frontend constant in app/src/lib/media.js
+# after regenerating thumbs/medium.
+MEDIA_VERSION = 3
+
+# /api/media/<path>, /api/media/thumb/<path-without-archive>, /api/media/vtt/<...>
+_MEDIA_PREFIX = "/api/media/"
+_DERIVED_SEGMENTS = ("thumb/", "vtt/", "medium/")
+
+
+def _source_for(url: str) -> Path | None:
+    """The file on disk whose mtime should version this URL.
+
+    A thumbnail is versioned by its SOURCE photograph, not by the cached
+    thumb: rotating a photo clears the cached thumb, so the thumb's own mtime
+    may not exist yet, while the photo's has certainly changed.
+    """
+    if not url.startswith(_MEDIA_PREFIX):
+        return None
+    rest = url[len(_MEDIA_PREFIX):].split("?", 1)[0]
+    for seg in _DERIVED_SEGMENTS:
+        if rest.startswith(seg):
+            rest = rest[len(seg):]
+            # thumb/vtt paths drop the "archive/" prefix that real paths carry
+            if not rest.startswith(("archive/", "heritage/", "collections/")):
+                rest = "archive/" + rest
+            break
+    if ".." in rest:
+        return None
+    return settings.photos_root / rest
 
 
 def with_v(url: str | None) -> str | None:
-    """Append ?v=MEDIA_VERSION (or &v=) to a /api/media/* URL for cache busting."""
+    """Append a per-file cache-bust token to an /api/media/* URL.
+
+    The token is the file's modification time, so editing a photo in place --
+    rotate, crop, tone -- changes every URL that points at it, everywhere, for
+    everyone. A single global MEDIA_VERSION could not do this: it was the same
+    for all 183,000 files and only a human could change it, so a rotated
+    photograph kept its URL and browsers went on serving the bytes they had
+    for the full `immutable, max-age=604800` week. See app issue #115.
+
+    Falls back to MEDIA_VERSION when the file cannot be stat'ed, which keeps
+    behaviour unchanged for URLs that do not name a real file.
+    """
     if not url:
         return url
+    token = MEDIA_VERSION
+    src = _source_for(url)
+    if src is not None:
+        try:
+            token = int(src.stat().st_mtime)
+        except OSError:
+            pass
     sep = "&" if "?" in url else "?"
-    return f"{url}{sep}v={MEDIA_VERSION}"
+    return f"{url}{sep}v={token}"

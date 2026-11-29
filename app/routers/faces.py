@@ -573,6 +573,13 @@ def _event_key(meta: dict):
 # How many candidates are worth enriching. Nobody works through more than a
 # few hundred faces in a sitting, and the enrichment is the entire cost.
 ENRICH_CAP = 1500
+# Largest total boost the enrichment below can add: +0.12 co-occurrence,
+# +0.10 event. The scan floor drops by this much so a face that only clears
+# the threshold once boosted is still collected.
+MAX_BOOST = 0.22
+# The scan never starts above this, so the pool the boosts are computed over is
+# the same whatever threshold was asked for.
+SCAN_FLOOR_CAP = 0.55
 
 
 @router.post("/search/by_person_temporal")
@@ -642,29 +649,72 @@ async def search_similar_faces_temporal(body: SearchByPersonTemporalBody):
     bucket_means: list[np.ndarray] = []
     bucket_info: list[dict] = []
 
-    if len(dated) >= body.min_bucket_faces * 2:
-        dated.sort(key=lambda x: x[1])
-        earliest = dated[0][1]
-        latest   = dated[-1][1]
-        span_years = (latest - earliest).days / 365.25
+    # One centroid PER CALENDAR YEAR, not per quantile of the face count.
+    #
+    # Equal-count buckets sound temporal and are not: somebody with 17,000
+    # tagged faces gets four buckets of 4,250, each spanning a decade, so every
+    # mean is still an average of a face across many years. Measured against a
+    # scanned childhood photograph of the owner:
+    #
+    #   single mean of all 17,234 faces        0.296   below threshold, invisible
+    #   four equal-count buckets               0.296   identical, no gain at all
+    #   the 1993 centroid                      0.639   obvious match
+    #
+    # Nine consecutive years each cleared 0.5 on that face. Searching for the
+    # owner across the whole archive found 37 unassigned candidates by centroid
+    # and 3,140 by nearest individual face -- the averaging, not the embedding,
+    # was throwing them away. Per-year centroids keep a centroid's denoising
+    # while staying specific to an era, which is also why the dating work
+    # measured them at 88.8% within two years against 74% for nearest
+    # neighbour. See app issue on Similar Faces recall.
+    MIN_YEAR_FACES = 4
 
-        if span_years >= 5:
-            use_temporal = True
-            n = min(body.n_buckets, len(dated) // body.min_bucket_faces)
-            bucket_size = len(dated) // n
+    # Four dated faces is enough to try: per-year centroids if any year is
+    # dense enough, grouped years otherwise. Requiring MIN_YEAR_FACES * 2 here
+    # sent sparse people straight to a single mean over their whole life.
+    if len(dated) >= 4:
+        dated.sort(key=lambda x: x[1])
+        by_year: dict[int, list[int]] = {}
+        for _pp, _dt, _idx in dated:
+            by_year.setdefault(_dt.year, []).append(_idx)
+        for year in sorted(by_year):
+            indices = by_year[year]
+            if len(indices) < MIN_YEAR_FACES:
+                continue
+            m = matrix[indices].mean(axis=0).astype(np.float32)
+            m /= np.linalg.norm(m) or 1.0
+            bucket_means.append(m)
+            bucket_info.append({"from": year, "to": year, "faces": len(indices)})
+        # A person with only a handful of faces spread thinly gets no year to
+        # itself, and would fall all the way back to one mean over everything.
+        # Group neighbouring years instead -- still era-specific, just coarser.
+        if len(bucket_means) < 2 and len(dated) >= 4:
+            bucket_means, bucket_info = [], []
+            n = max(2, min(body.n_buckets, len(dated) // 2))
+            size = len(dated) // n
             for i in range(n):
-                start = i * bucket_size
-                end   = start + bucket_size if i < n - 1 else len(dated)
-                chunk = dated[start:end]
-                indices = [x[2] for x in chunk]
-                m = matrix[indices].mean(axis=0).astype(np.float32)
+                lo = i * size
+                hi = lo + size if i < n - 1 else len(dated)
+                chunk = dated[lo:hi]
+                if not chunk:
+                    continue
+                m = matrix[[x[2] for x in chunk]].mean(axis=0).astype(np.float32)
                 m /= np.linalg.norm(m) or 1.0
                 bucket_means.append(m)
-                bucket_info.append({
-                    "from": chunk[0][1].year,
-                    "to":   chunk[-1][1].year,
-                    "faces": len(chunk),
-                })
+                bucket_info.append({"from": chunk[0][1].year, "to": chunk[-1][1].year,
+                                    "faces": len(chunk)})
+        if bucket_means:
+            use_temporal = True
+            # The years that did not reach MIN_YEAR_FACES still hold faces, and
+            # so do the undated ones. Roll both into one extra centroid rather
+            # than discarding them.
+            leftover = [i for y, ii in by_year.items() if len(ii) < MIN_YEAR_FACES
+                        for i in ii] + undated_indices
+            if len(leftover) >= MIN_YEAR_FACES:
+                m = matrix[leftover].mean(axis=0).astype(np.float32)
+                m /= np.linalg.norm(m) or 1.0
+                bucket_means.append(m)
+                bucket_info.append({"from": None, "to": None, "faces": len(leftover)})
 
     if not use_temporal:
         # Fall back: single mean over all faces
@@ -692,7 +742,22 @@ async def search_similar_faces_temporal(body: SearchByPersonTemporalBody):
     def _scan():
         best: dict[tuple[str, int], dict] = {}
         # Search with each bucket mean, keep max similarity per face
-        floor = 1.0 - body.threshold
+        # The badge on each card shows the similarity AFTER the co-occurrence
+        # and event boosts (up to +0.22 between them), but this floor was
+        # applied to the raw score before them. So "70% alike" returned 58
+        # faces badged 70-89%, and "75% alike" returned nothing at all -- the
+        # raw scores topped out at 0.829 and only three cleared 0.75, while
+        # the page was advertising 0.89. The threshold has to mean the number
+        # the reader can see.
+        #
+        # Gather below the asked-for floor by the largest boost possible, then
+        # filter on the boosted score once the boosts are known.
+        # Capped, so the candidate pool does not shrink as the reader tightens
+        # the dropdown. The event boost counts how many COLLECTED candidates
+        # share an event, so a pool that narrows with the threshold gives the
+        # same face a different score at different settings -- which is how
+        # "85% alike" returned nothing while "80% alike" showed badges of 89%.
+        floor = max(0.0, min((1.0 - body.threshold) - MAX_BOOST, SCAN_FLOOR_CAP))
 
         # Which rows are out of the running before ranking starts.
         #
@@ -810,7 +875,13 @@ async def search_similar_faces_temporal(body: SearchByPersonTemporalBody):
 
     # Event clustering: group by (date, ~1km grid), count hits >= base threshold
     from collections import defaultdict
-    EVENT_BASE = max(0.55, 1.0 - body.threshold - 0.1)
+    # Fixed, not derived from the threshold. This decides which candidates
+    # count toward an event, so tying it to the dropdown made the same
+    # photograph score differently at different settings: at "80% alike" a
+    # face badged 0.89, and at "85% alike" the same face scored lower than
+    # 0.85 and disappeared. A boost has to describe the photograph, not the
+    # question that was asked about it.
+    EVENT_BASE = 0.55
     event_hits: dict = defaultdict(int)
     for r in best.values():
         if r["similarity"] >= EVENT_BASE:
@@ -819,6 +890,7 @@ async def search_similar_faces_temporal(body: SearchByPersonTemporalBody):
                 event_hits[key] += 1
 
     # Apply boosts and build final list
+    wanted = 1.0 - body.threshold
     results = []
     for r in best.values():
         sim = r["similarity"]
@@ -834,6 +906,9 @@ async def search_similar_faces_temporal(body: SearchByPersonTemporalBody):
         if ekey and event_hits.get(ekey, 0) >= 2:
             sim = min(1.0, sim + min((event_hits[ekey] - 1) * 0.03, 0.10))
 
+        # Filter on the boosted score -- the one the card displays.
+        if sim < wanted:
+            continue
         results.append({**r, "similarity": round(sim, 4), "distance": round(1.0 - sim, 4)})
 
     results.sort(key=lambda r: -r["similarity"])

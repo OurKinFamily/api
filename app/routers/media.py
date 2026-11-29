@@ -1,16 +1,50 @@
 import re
+import subprocess
+from functools import lru_cache
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 
 from app.config import settings
 
 router = APIRouter(prefix="/media", tags=["media"])
 
-# Bump frontend MEDIA_VERSION (app/src/lib/media.js) to invalidate browser caches
-# after a thumb regen. URLs are immutable for 7d unless ?v= changes.
-CACHE_HEADERS = {"Cache-Control": "public, max-age=604800, immutable"}
+# `immutable` was a promise these bytes never change, and it was false: a photo
+# can be rotated, cropped or tone-adjusted in place and keeps its path. The API
+# now puts each file's mtime in the URLs it hands out (see config.with_v), which
+# covers every URL the API generates -- but the frontend also builds URLs itself
+# for deep links, where it cannot know an mtime. So the header has to be honest
+# too: cache freely, but check with us first.
+#
+# A revalidation is a conditional request answered by a 304 with no body, which
+# is cheap; FileResponse supplies the ETag and Last-Modified that make it work.
+# The week of blind caching was buying very little on a local archive and cost
+# us a rotated photograph still showing its old orientation for seven days.
+# See app issue #115.
+CACHE_HEADERS = {"Cache-Control": "public, max-age=0, must-revalidate"}
+
+def cached_file(path: Path, request: Request, media_type: str | None = None):
+    """A FileResponse that answers conditional requests with 304.
+
+    Starlette's FileResponse sets an ETag but never checks `If-None-Match`, so
+    `must-revalidate` without this means every revalidation re-sends the whole
+    image -- a 500-photo grid re-downloading megabytes on each visit. With it,
+    an unchanged file costs an empty 304.
+
+    The tag is the file's mtime and size, which is what changes when a photo is
+    rotated, cropped or tone-adjusted in place. See app issue #115.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        raise HTTPException(status_code=404, detail="Not found")
+    etag = f'"{int(st.st_mtime)}-{st.st_size}"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={**CACHE_HEADERS, "ETag": etag})
+    return FileResponse(path, media_type=media_type,
+                        headers={**CACHE_HEADERS, "ETag": etag})
+
 
 THUMBS_ROOT = settings.photos_root / "__thumbs"
 # /photos is mounted read-only in container, so on-demand caches live in
@@ -23,6 +57,37 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".tif"
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi"}
 
 
+@lru_cache(maxsize=8192)
+def _probe_codec(path_str: str, mtime: int) -> str:
+    try:
+        return subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0", path_str],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        return ""
+
+
+def _playable_type(path: Path) -> str | None:
+    """Serve an H.264 .mov as video/mp4 so a browser will actually play it.
+
+    An H.264/AAC stream in a QuickTime container is an MP4-compatible stream;
+    only the label differs, and Chrome refuses video/quicktime outright. About
+    two thirds of the 13k proxy-less .mov files in the archive are already
+    H.264, so relabelling makes them play with no transcoding at all. HEVC and
+    ProRes genuinely need a proxy and are left alone.
+
+    Returning None means "let FileResponse guess", which is today's behaviour.
+    """
+    if path.suffix.lower() not in {".mov", ".m4v"}:
+        return None
+    try:
+        mtime = int(path.stat().st_mtime)
+    except OSError:
+        return None
+    return "video/mp4" if _probe_codec(str(path), mtime) == "h264" else None
+
+
 def _srt_to_vtt(srt: str) -> str:
     # WebVTT = SRT with a header and '.' decimal separators in timestamps
     body = re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", srt)
@@ -30,7 +95,7 @@ def _srt_to_vtt(srt: str) -> str:
 
 
 @router.get("/thumb/{path:path}")
-async def serve_thumb(path: str):
+async def serve_thumb(path: str, request: Request):
     # Photo paths in DB are "archive/YYYY/MM/..." but thumbs omit the "archive/" prefix
     thumb_path = path.removeprefix("archive/")
     thumb = (THUMBS_ROOT / (thumb_path + ".webp")).resolve()
@@ -39,7 +104,7 @@ async def serve_thumb(path: str):
     except ValueError:
         raise HTTPException(status_code=403, detail="Forbidden")
     if thumb.exists():
-        return FileResponse(thumb, media_type="image/webp", headers=CACHE_HEADERS)
+        return cached_file(thumb, request, "image/webp")
 
     # Resolve source under photos_root. Archive paths arrive with the
     # "archive/" prefix stripped (gallery convention); other trees like
@@ -58,7 +123,7 @@ async def serve_thumb(path: str):
     if src is not None:
         poster = src.parent / (src.name + ".poster.jpg")
         if poster.exists():
-            return FileResponse(poster, media_type="image/jpeg", headers=CACHE_HEADERS)
+            return cached_file(poster, request, "image/jpeg")
 
     # Fallback 2: image missing a webp thumb — generate on-demand, cache to /tmp.
     if src is not None and src.suffix.lower() in IMAGE_EXTS:
@@ -68,7 +133,7 @@ async def serve_thumb(path: str):
         except ValueError:
             raise HTTPException(status_code=403, detail="Forbidden")
         if cached.exists():
-            return FileResponse(cached, media_type="image/webp", headers=CACHE_HEADERS)
+            return cached_file(cached, request, "image/webp")
         from PIL import Image, ImageOps
         try:
             img = Image.open(src)
@@ -78,7 +143,7 @@ async def serve_thumb(path: str):
             img.convert("RGB").save(cached, "WEBP", quality=80)
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"thumb gen failed: {e}")
-        return FileResponse(cached, media_type="image/webp", headers=CACHE_HEADERS)
+        return cached_file(cached, request, "image/webp")
 
     raise HTTPException(status_code=404, detail="Thumbnail not found")
 
@@ -99,7 +164,7 @@ async def serve_vtt(path: str):
 
 
 @router.get("/medium/{path:path}")
-async def serve_medium(path: str):
+async def serve_medium(path: str, request: Request):
     """Medium-res webp (longest edge MEDIUM_MAX). Generated on first request, cached on disk."""
     src_rel = path.removeprefix("archive/")
     cached = (MEDIUM_ROOT / (src_rel + ".webp")).resolve()
@@ -108,7 +173,7 @@ async def serve_medium(path: str):
     except ValueError:
         raise HTTPException(status_code=403, detail="Forbidden")
     if cached.exists():
-        return FileResponse(cached, media_type="image/webp", headers=CACHE_HEADERS)
+        return cached_file(cached, request, "image/webp")
 
     src = (settings.photos_root / path).resolve()
     try:
@@ -140,12 +205,12 @@ async def serve_medium(path: str):
         img.convert("RGB").save(cached, "WEBP", quality=85)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"resize failed: {e}")
-    return FileResponse(cached, media_type="image/webp", headers=CACHE_HEADERS)
+    return cached_file(cached, request, "image/webp")
 
 
 
 @router.get("/{path:path}")
-async def serve_media(path: str):
+async def serve_media(path: str, request: Request):
     full_path = settings.photos_root / path
     if not full_path.exists() or not full_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
@@ -157,8 +222,11 @@ async def serve_media(path: str):
     # don't play in most browsers. Proxies live in a parallel /photos/__web tree
     # (mirroring the original's path) so archive scanners / extractors never see
     # them. Generated by workshop/tools/make_web_proxies.py.
+    media_type = None
     if full_path.suffix.lower() in VIDEO_EXTS:
         proxy = settings.photos_root / "__web" / Path(path).with_suffix(".web.mp4")
         if proxy.exists():
             full_path = proxy
-    return FileResponse(full_path, headers=CACHE_HEADERS)
+        else:
+            media_type = _playable_type(full_path)
+    return cached_file(full_path, request, media_type)

@@ -1435,8 +1435,19 @@ async def get_relatives(person_id: str):
                    parents: [g IN gps_per_parent WHERE g.id IS NOT NULL]
                  }) AS parents
 
-            OPTIONAL MATCH (p)-[:MARRIED_TO]->(spouse:Person)
-            WITH p, children, parents, collect(DISTINCT {id: spouse.id, name: spouse.name, known_as: spouse.known_as, avatar: spouse.avatar}) AS spouses
+            // The marriage edge carries whether it ended, so a former spouse
+            // can be shown as one. Without this the page lists both of
+            // somebody's marriages as current -- Patty reads as married to
+            // Stephen D. Young and John Forrence at the same time.
+            OPTIONAL MATCH (p)-[m:MARRIED_TO]->(spouse:Person)
+            WITH p, children, parents, collect(DISTINCT {
+                   id: spouse.id, name: spouse.name, known_as: spouse.known_as,
+                   avatar: spouse.avatar,
+                   ended: coalesce(m.ended, false),
+                   ended_date: m.ended_date,
+                   ended_reason: m.ended_reason,
+                   marriage_date: m.marriage_date
+                 }) AS spouses
 
             OPTIONAL MATCH (par2:Person)-[:PARENT_OF]->(p)
             OPTIONAL MATCH (par2)-[:PARENT_OF]->(sibling:Person) WHERE sibling.id <> p.id
