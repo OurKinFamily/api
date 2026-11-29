@@ -104,6 +104,7 @@ Per router, every mutation endpoint emits one terminal event:
 | `places` | (read-only currently) |
 | `admin` | PUT /avatar → `person.avatar_updated`, etc. |
 | `jobs` | START/COMPLETE/FAIL events |
+| `auth` | POST /login → `auth.signed_in` (failures: `auth.login_failed`), POST /invites → `user.invited`, POST /invite/{t}/accept → `user.joined`, POST /reset-password/{t} → `user.password_reset`, POST /request-access → `user.asked_to_join`, stand-in email → `email.would_send` (link only when local — never ship tokens) |
 
 ## What NOT to log
 

@@ -4,6 +4,8 @@ from app.db.neo4j import init_driver, close_driver
 from app.log import logger
 from app.middleware.auth import AuthMiddleware
 from app.middleware.request_log import RequestLogMiddleware
+from app.middleware.session import SessionMiddleware
+from app.routers import auth
 from app.routers import people, media, jobs, gallery, faces, admin, places, groups, suggestions, heritage, me, albums, search
 
 
@@ -24,7 +26,10 @@ app = FastAPI(title="ourkin API", lifespan=lifespan)
 # Starlette walks middleware in reverse-add order.
 app.add_middleware(AuthMiddleware)
 app.add_middleware(RequestLogMiddleware)
+# Added last so it runs first: everything after it knows who is signed in.
+app.add_middleware(SessionMiddleware)
 
+app.include_router(auth.router)
 app.include_router(people.router)
 app.include_router(media.router)
 app.include_router(jobs.router)

@@ -15,7 +15,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from app.deps import can_see_gallery, current_email, is_admin_email
+from app.deps import can_see_gallery, current_email, is_admin_email, is_owner_request
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -24,6 +24,18 @@ WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 # (the `/api` prefix is stripped before it reaches here). Keep this list tiny and
 # obviously-read-only.
 READ_ONLY_WRITE_PATHS = {"/search", "/api/search"}
+
+# Signing in can't require being signed in. These write endpoints are open to
+# anyone; each one does its own checking (a valid token, a password, a rate
+# limit). Exact paths, or prefixes ending in "/" for the token-carrying ones.
+PUBLIC_WRITE_PATHS = {"/auth/login", "/auth/logout", "/auth/forgot-password", "/auth/request-access"}
+PUBLIC_WRITE_PREFIXES = ("/auth/invite/", "/auth/reset-password/")
+
+
+def _public_write(path: str) -> bool:
+    path = path.removeprefix("/api")
+    return path in PUBLIC_WRITE_PATHS or path.startswith(PUBLIC_WRITE_PREFIXES)
+
 
 # Write endpoints open to anyone in GALLERY_EMAILS, not just the owner —
 # uploading photos is a gallery-tier privilege. Prefix-matched (job id follows).
@@ -39,7 +51,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if (
             request.method in WRITE_METHODS
             and request.url.path not in READ_ONLY_WRITE_PATHS
-            and not is_admin_email(email)
+            and not _public_write(request.url.path)
+            and not (is_owner_request(request) or is_admin_email(email))
         ):
             # Gallery users may upload, even though the rest of the write API is
             # owner-only.

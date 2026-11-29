@@ -13,8 +13,14 @@ GALLERY_EMAILS = ADMIN_EMAILS | frozenset({
 })
 
 
+def current_user(request: Request) -> dict | None:
+    """The signed-in account from the session cookie (SessionMiddleware), or None."""
+    return getattr(request.state, "user", None)
+
+
 def current_email(request: Request) -> str | None:
-    """Who is asking: the Cloudflare Access header, else DEV_USER_EMAIL, else nobody.
+    """Who is asking: a signed-in session, else the Cloudflare Access header,
+    else DEV_USER_EMAIL, else nobody.
 
     The only place in the api that answers this — every router and the request
     log ask here. There is deliberately NO built-in default. There used to be
@@ -24,7 +30,16 @@ def current_email(request: Request) -> str | None:
     the day it doesn't. DEV_USER_EMAIL is set only in a local dev shell, never
     in a deployed environment, so a header-less request there is anonymous.
     """
+    user = current_user(request)
+    if user:
+        return user["email"]
     return request.headers.get(CF_EMAIL_HEADER) or os.environ.get("DEV_USER_EMAIL") or None
+
+
+def is_owner_request(request: Request) -> bool:
+    """Signed in as the owner — the account above every role and permission."""
+    user = current_user(request)
+    return bool(user and user.get("is_owner"))
 
 
 def is_admin_email(email: str | None) -> bool:
@@ -39,7 +54,7 @@ def can_see_gallery(email: str | None) -> bool:
 
 async def require_admin(request: Request) -> str:
     email = current_email(request)
-    if not is_admin_email(email):
+    if not (is_owner_request(request) or is_admin_email(email)):
         raise HTTPException(403, "Admin required")
     return email or ""
 
@@ -47,4 +62,5 @@ async def require_admin(request: Request) -> str:
 def is_admin_request(request: Request) -> bool:
     """True if the caller is an admin. For read endpoints that show more to the
     owner (e.g. private collections / bios) than to family viewers."""
-    return is_admin_email(getattr(request.state, "user_email", None) or current_email(request))
+    return is_owner_request(request) or is_admin_email(
+        getattr(request.state, "user_email", None) or current_email(request))

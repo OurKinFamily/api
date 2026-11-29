@@ -8,3 +8,5 @@ Pillow
 python-multipart
 loguru
 httpx
+pymysql
+argon2-cffi
