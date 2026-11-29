@@ -258,3 +258,32 @@ async def test_back_to_original_needs_its_flag_and_an_original(monkeypatch, tmp_
         "entitlements": {"CAN_VIEW_PHOTOS": "all", "CAN_RESTORE_ORIGINAL": None}})
     r = await _post("/gallery/media/original?path=archive/a.jpg")
     assert r.status_code == 404 and "No original" in r.json()["detail"]
+
+
+# ── hide ─────────────────────────────────────────────────────────────────────
+
+async def test_a_hide_is_undone_like_any_other_change(world, monkeypatch):
+    world.graph[(PATH, "hidden")] = {"hidden": False, "reason": None}
+    cid = world._insert(PATH, "hidden", {"hidden": False, "reason": None},
+                        {"hidden": True, "reason": None}, "u-bob", None, None, None)
+    world.graph[(PATH, "hidden")] = {"hidden": True, "reason": None}
+    _as(monkeypatch, "u-bob", {"CAN_UNDO_OWN_CHANGES": None})
+    assert (await _post(f"/changes/{cid}/undo")).status_code == 200
+    assert world.graph[(PATH, "hidden")] == {"hidden": False, "reason": None}
+
+
+async def test_hiding_needs_its_flag(monkeypatch):
+    monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
+    monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
+        "id": "u-bob", "email": "b@example.com", "is_owner": False, "person_id": "p",
+        "entitlements": {"CAN_VIEW_PHOTOS": "all"}})
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t",
+                           cookies={"ourkin_session": "x"}) as c:
+        r = await c.patch("/gallery/media/hidden", json={"paths": [PATH], "hidden": True})
+    assert r.status_code == 403 and r.json()["detail"] == "Not allowed"
+
+
+def test_seeing_hidden_photos_needs_its_flag():
+    from app.routers.gallery import _may_see_hidden
+    assert not _may_see_hidden(_Req({"email": "b@example.com", "entitlements": {"CAN_VIEW_PHOTOS": "all"}}))
+    assert _may_see_hidden(_Req({"email": "b@example.com", "entitlements": {"CAN_VIEW_HIDDEN_PHOTOS": "all"}}))

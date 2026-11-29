@@ -70,6 +70,8 @@ async def _undo(request: Request, ch: dict, batch_id: str | None = None) -> dict
     if ch["undone_by"]:
         raise HTTPException(409, "That change has already been undone.")
     if ch["field"] not in log_.FIELDS:
+        if (ch.get("after") or {}).get("action") == "delete":
+            raise HTTPException(409, "A deleted photo is brought back from Admin → Trash.")
         raise HTTPException(409, "Picture edits are undone with “Back to original”, which undoes them all.")
     if not _may_undo(request, ch):
         raise HTTPException(403, "Not allowed")

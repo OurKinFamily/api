@@ -29,7 +29,7 @@ from app.config import settings
 from app.deps import current_email, current_user
 from app.log import logger
 
-FIELDS = ("date", "place", "caption")
+FIELDS = ("date", "place", "caption", "hidden")
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi"}
 
 _READ = {
@@ -40,6 +40,8 @@ _READ = {
                 RETURN {latitude: m.latitude, longitude: m.longitude,
                         place_name: m.location_city, source: m.location_source} AS v""",
     "caption": "MATCH (m:Media {path: $path}) RETURN {description: m.description} AS v",
+    "hidden": """MATCH (m:Media {path: $path})
+                 RETURN {hidden: coalesce(m.hidden, false), reason: m.hidden_reason} AS v""",
 }
 
 _APPLY = {
@@ -52,6 +54,9 @@ _APPLY = {
                     m.location_city = $v.place_name, m.location_source = $v.source
                 RETURN m.path AS path""",
     "caption": "MATCH (m:Media {path: $path}) SET m.description = $v.description RETURN m.path AS path",
+    "hidden": """MATCH (m:Media {path: $path})
+                 SET m.hidden = $v.hidden, m.hidden_reason = $v.reason
+                 RETURN m.path AS path""",
 }
 
 

@@ -62,7 +62,7 @@ CONFIDENCE_SETS = {
 
 
 def build_media_filters(
-    *, min_confidence="all", confidence=None, include_hidden=False,
+    *, min_confidence="all", confidence=None, include_hidden=False, only_hidden=False,
     year_from=None, year_to=None, ts_from=None, ts_to=None,
     media_type="all", person_ids=None, undated=False, gps="both",
     camera_model=None, unassigned_faces=False, favorited_by=None,
@@ -91,7 +91,9 @@ def build_media_filters(
     # `hidden` means "this is archive material but not something to scroll
     # past" -- 763 geocache find photos, for instance, which are a logbook
     # rather than a family album. The filter panel can ask for them back.
-    if not include_hidden:
+    if only_hidden:
+        conditions.append("p.hidden = true")
+    elif not include_hidden:
         conditions.append("(p.hidden IS NULL OR p.hidden = false)")
     if undated:
         # The "0000" / no-date bucket — scanned albums and the like with no
@@ -161,6 +163,14 @@ def build_media_filters(
     return "MATCH (p:Media)", where, params
 
 
+def _may_see_hidden(request: Request) -> bool:
+    """Hidden photos are left out of the gallery (only — hidden is gallery
+    clutter, nothing else). Seeing them needs CAN_VIEW_HIDDEN_PHOTOS; before
+    sessions, the owner. Without it the ask is ignored, not refused."""
+    from app.deps import is_admin_request
+    return can(request, "CAN_VIEW_HIDDEN_PHOTOS", legacy=is_admin_request(request))
+
+
 async def _favoriting_person(request: Request, favorites: bool = True,
                              favorites_of: str | None = None) -> str | None:
     """Whose favorites, if any. `favorites` means the asker's own — the same
@@ -186,6 +196,7 @@ async def list_media(
     min_confidence: str           = Query(default="all"),   # this level and better
     confidence:     Optional[str] = Query(default=None),    # exactly this level
     include_hidden: bool          = Query(default=False),   # show media marked hidden
+    only_hidden:    bool          = Query(default=False),   # only media marked hidden
     year_from:      Optional[int] = Query(default=None),
     year_to:        Optional[int] = Query(default=None),
     ts_from:        Optional[str] = Query(default=None),       # ISO timestamp, takes precedence over year_from
@@ -204,10 +215,12 @@ async def list_media(
     favorited_by = await _favoriting_person(request, favorites, favorites_of)
     if not can(request, "CAN_VIEW_PHOTO_INFO"):
         camera_model = None     # filtering by camera would tell you the camera
+    if not _may_see_hidden(request):
+        include_hidden = only_hidden = False
     match, where, filter_params = build_media_filters(
         favorited_by=favorited_by,
         min_confidence=min_confidence, confidence=confidence,
-        include_hidden=include_hidden, year_from=year_from, year_to=year_to,
+        include_hidden=include_hidden, only_hidden=only_hidden, year_from=year_from, year_to=year_to,
         ts_from=ts_from, ts_to=ts_to, media_type=media_type,
         person_ids=person_ids, undated=undated, gps=gps,
         camera_model=camera_model, unassigned_faces=unassigned_faces,
@@ -288,6 +301,7 @@ async def media_counts(
     min_confidence: str           = Query(default="all"),   # this level and better
     confidence:     Optional[str] = Query(default=None),    # exactly this level
     include_hidden: bool          = Query(default=False),   # show media marked hidden
+    only_hidden:    bool          = Query(default=False),   # only media marked hidden
     media_type:     str           = Query(default="all"),
     person_ids:     Optional[str] = Query(default=None),
     gps:            str           = Query(default="both"),
@@ -317,10 +331,12 @@ async def media_counts(
 
     if not can(request, "CAN_VIEW_PHOTO_INFO"):
         camera_model = None     # mirrors /gallery, so the counts agree
+    if not _may_see_hidden(request):
+        include_hidden = only_hidden = False
     match, where, params = build_media_filters(
         favorited_by=await _favoriting_person(request, favorites, favorites_of),
         min_confidence=min_confidence, confidence=confidence,
-        include_hidden=include_hidden, media_type=media_type,
+        include_hidden=include_hidden, only_hidden=only_hidden, media_type=media_type,
         person_ids=person_ids, gps=gps, camera_model=camera_model,
     )
     # Undated media has no bucket to live in; the grid shows it in its own
@@ -619,7 +635,7 @@ class HideBody(BaseModel):
     reason: Optional[str] = None
 
 
-@router.patch("/media/hidden")
+@router.patch("/media/hidden", dependencies=[require("CAN_HIDE_PHOTOS")])
 async def set_media_hidden(request: Request, body: HideBody):
     """Mark media as hidden from the gallery, or unhide it.
 
@@ -631,19 +647,18 @@ async def set_media_hidden(request: Request, body: HideBody):
     """
     import uuid
     bulk_id = uuid.uuid4().hex[:12]
+    value = {"hidden": body.hidden, "reason": body.reason if body.hidden else None}
+    updated = 0
+    # One photo at a time, so each keeps its own before/after in the history
+    # (and a bulk hide is one batch, undone together).
     async with get_session() as session:
-        result = await session.run(
-            """
-            UNWIND $paths AS p
-            MATCH (m:Media {path: p})
-            SET m.hidden        = $hidden,
-                m.hidden_reason = CASE WHEN $hidden THEN $reason ELSE NULL END
-            RETURN count(m) AS n
-            """,
-            paths=body.paths, hidden=body.hidden, reason=body.reason,
-        )
-        rec = await result.single()
-    updated = rec["n"] if rec else 0
+        for p in body.paths:
+            before = await history.read(session, p, "hidden")
+            if before is None:
+                continue
+            await history.apply(session, p, "hidden", value)
+            if await history.record_or_put_back(request, session, "hidden", p, before, value, bulk_id):
+                updated += 1
     logger.bind(
         event="media.hidden" if body.hidden else "media.unhidden",
         bulk_id=bulk_id,
@@ -653,7 +668,8 @@ async def set_media_hidden(request: Request, body: HideBody):
         by=getattr(request.state, "user_email", None),
         request_id=getattr(request.state, "request_id", None),
     ).info("media hidden" if body.hidden else "media unhidden")
-    return {"updated": updated, "requested": len(body.paths), "hidden": body.hidden}
+    return {"updated": updated, "requested": len(body.paths), "hidden": body.hidden,
+            "batch_id": bulk_id}
 
 
 @router.patch("/media/location/bulk", dependencies=[require("CAN_EDIT_LOCATIONS"), require("CAN_EDIT_IN_BULK")])
@@ -1379,14 +1395,25 @@ async def back_to_original_endpoint(request: Request, path: str = Query(...)):
     return result
 
 
-@router.delete("/media", status_code=204)
+# The labels a photo can carry. A deleted photo has them all removed and
+# swapped for :Deleted — every query in the api asks for :Media, so it drops
+# out everywhere at once — and gets them back on restore.
+MEDIA_LABELS = ("Media", "Photo", "Video", "Heritage", "Document", "Audio")
+_RELABEL = "\n".join(
+    f"FOREACH (_ IN CASE WHEN '{l}' IN m.deleted_labels THEN [1] ELSE [] END | SET m:{l})"
+    for l in MEDIA_LABELS)
+
+
+@router.delete("/media", status_code=204, dependencies=[require("CAN_DELETE_PHOTOS")])
 async def delete_media(request: Request, path: str = Query(...)):
-    """Soft-delete a Media node + its file + all sidecar siblings. The
-    file and its `.json` / `.faces.json` / `.objects.json` / `.poster.jpg`
-    / `.srt` / `.txt` / `_plain.txt` companions all move to
-    `/photos/trash/<original-subpath>/` so the disk-report's drift
-    detection stops flagging them as "unindexed", and they can be
-    restored by moving them back. The Neo4j node is detached + deleted.
+    """Delete a photo — softly, so it can be brought back whole.
+
+    The file and its sidecar companions move to `/photos/trash/<path>`, as
+    before. The graph node is no longer destroyed (that took its faces,
+    albums, favorites and people with it, past any undo): it keeps every
+    relationship and swaps its labels for :Deleted, remembering what they
+    were. Restore (POST /gallery/trash/restore) moves the files back and
+    gives the labels back. Listed on Admin → Trash.
     """
     from pathlib import Path
     src = settings.photos_root / path
@@ -1420,10 +1447,22 @@ async def delete_media(request: Request, path: str = Query(...)):
 
     async with get_session() as session:
         res = await session.run(
-            "MATCH (m:Media {path: $path}) DETACH DELETE m RETURN 1 AS ok",
-            path=path,
+            f"""
+            MATCH (m:Media {{path: $path}})
+            SET m.deleted_labels = [l IN labels(m) WHERE l IN $known],
+                m.deleted_at = toString(datetime()), m.deleted_by = $by,
+                m.trashed_files = $moved
+            REMOVE {", ".join(f"m:{l}" for l in MEDIA_LABELS)}
+            SET m:Deleted
+            RETURN 1 AS ok
+            """,
+            path=path, known=list(MEDIA_LABELS), moved=moved,
+            by=getattr(request.state, "user_email", None),
         )
         node_existed = bool(await res.single())
+    if node_existed:
+        await history.record_image(request, path, "delete", None,
+                                   {"width": None, "height": None, "version": None})
 
     if not node_existed and not file_existed:
         raise HTTPException(404, "Media not found in graph or on disk")
@@ -1437,6 +1476,57 @@ async def delete_media(request: Request, path: str = Query(...)):
         by=getattr(request.state, "user_email", None),
         request_id=getattr(request.state, "request_id", None),
     ).info("media deleted")
+
+
+@router.get("/trash", dependencies=[require("CAN_DELETE_PHOTOS")])
+async def list_trash(limit: int = 200):
+    """Deleted photos, newest first — for Admin → Trash."""
+    async with get_session() as session:
+        rows = await (await session.run(
+            """
+            MATCH (m:Deleted)
+            OPTIONAL MATCH (p:Person)-[:APPEARS_IN]->(m)
+            WITH m, collect(DISTINCT p.name)[..6] AS people
+            RETURN m.path AS path, m.deleted_at AS deleted_at, m.deleted_by AS deleted_by,
+                   m.timestamp AS timestamp, m.width AS width, m.height AS height,
+                   'Video' IN m.deleted_labels AS is_video, people
+            ORDER BY m.deleted_at DESC LIMIT $limit
+            """, limit=limit)).data()
+    for r in rows:
+        r["thumbnail_url"] = with_v(f"/api/media/thumb/{r['path'].removeprefix('archive/')}")
+    return {"items": rows}
+
+
+@router.post("/trash/restore", dependencies=[require("CAN_DELETE_PHOTOS")])
+async def restore_from_trash(request: Request, path: str = Query(...)):
+    """Bring a deleted photo back whole: files out of the trash, labels back,
+    and every face, album and favorite still attached because they never
+    left."""
+    trash_root = settings.photos_root / "trash"
+    async with get_session() as session:
+        rec = await (await session.run(
+            "MATCH (m:Deleted {path: $path}) RETURN m.trashed_files AS files", path=path)).single()
+        if not rec:
+            raise HTTPException(404, "That photo isn't in the trash.")
+        if await (await session.run("MATCH (m:Media {path: $path}) RETURN 1", path=path)).single():
+            raise HTTPException(409, "Another photo now sits at that path, so this one can't go back there.")
+        for rel in rec["files"] or []:
+            src, dst = trash_root / rel, settings.photos_root / rel
+            if src.exists() and not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src.rename(dst)
+        await session.run(
+            f"""
+            MATCH (m:Deleted {{path: $path}})
+            {_RELABEL}
+            REMOVE m:Deleted, m.deleted_labels, m.deleted_at, m.deleted_by, m.trashed_files
+            """, path=path)
+    await history.record_image(request, path, "undelete", None,
+                               {"width": None, "height": None, "version": None})
+    logger.bind(event="media.undeleted", path=path,
+                by=getattr(request.state, "user_email", None),
+                request_id=getattr(request.state, "request_id", None)).info("media restored from trash")
+    return {"path": path, "restored": True}
 
 
 @router.get("/years")
@@ -1592,6 +1682,7 @@ async def _media_detail(path: str) -> dict:
             # Whether Repair can run here, and why not — so the button can
             # say so rather than spending minutes finding out.
             base["repair"] = await _repairable(session, path)
+            base["hidden"] = bool(media_node.get("hidden"))
     except Exception as e:
         log.warning(f"Neo4j query failed for {path}: {e}")
 

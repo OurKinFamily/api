@@ -49,6 +49,8 @@ ENTITLED_WRITES = {
     ("PATCH", "/gallery/media/description"),                      # CAN_EDIT_DESCRIPTIONS
     ("PATCH", "/gallery/media/bulk"),                             # + CAN_EDIT_IN_BULK
     ("PATCH", "/gallery/media/location/bulk"),                    # + CAN_EDIT_IN_BULK
+    ("PATCH", "/gallery/media/hidden"),                           # CAN_HIDE_PHOTOS
+    ("DELETE", "/gallery/media"), ("POST", "/gallery/trash/restore"),  # CAN_DELETE_PHOTOS
 }
 # Same promise, for paths that carry an id: POST /changes/<id>/undo and
 # /changes/batch/<id>/undo check CAN_UNDO_OWN_CHANGES / CAN_UNDO_ANY_CHANGE.
