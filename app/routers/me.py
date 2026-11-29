@@ -1,25 +1,19 @@
 """Current-user-scoped endpoints.
 
 Identity is read from the Cloudflare Access `cf-access-authenticated-user-email`
-header (with a DEV_USER_EMAIL fallback for local dev). All endpoints here
+header (DEV_USER_EMAIL in local dev only — see app.deps.current_email). All endpoints here
 operate on the logged-in user's data — favorites, preferences, etc.
 """
-import os
 from fastapi import APIRouter, HTTPException, Request, Query
 from app.config import with_v
 from app.db.neo4j import get_session
 from app.log import logger
+from app.deps import current_email
 
 router = APIRouter(prefix="/me", tags=["me"])
 
-CF_EMAIL_HEADER = "cf-access-authenticated-user-email"
-
-
-def _current_email(request: Request) -> str | None:
-    return (
-        request.headers.get(CF_EMAIL_HEADER)
-        or os.environ.get("DEV_USER_EMAIL", "stephenyoung7267@gmail.com")
-    )
+# Who is asking comes from one place: app.deps.current_email.
+_current_email = current_email
 
 
 async def _require_user_id(request: Request) -> str:

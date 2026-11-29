@@ -8,7 +8,6 @@ Albums are created by the logged-in user (resolved from Cloudflare Access
 header). Other family members can still ADD media to a shared album they
 didn't create — same shared-archive feel as Groups / Connections.
 """
-import os
 import uuid
 from enum import Enum
 from fastapi import APIRouter, HTTPException, Request, Query
@@ -16,6 +15,7 @@ from pydantic import BaseModel
 from app.config import with_v
 from app.db.neo4j import get_session
 from app.log import logger
+from app.deps import current_email
 
 
 def _ctx(request: Request) -> dict:
@@ -26,14 +26,8 @@ def _ctx(request: Request) -> dict:
 
 router = APIRouter(prefix="/albums", tags=["albums"])
 
-CF_EMAIL_HEADER = "cf-access-authenticated-user-email"
-
-
-def _current_email(request: Request) -> str | None:
-    return (
-        request.headers.get(CF_EMAIL_HEADER)
-        or os.environ.get("DEV_USER_EMAIL", "stephenyoung7267@gmail.com")
-    )
+# Who is asking comes from one place: app.deps.current_email.
+_current_email = current_email
 
 
 async def _current_user_id(request: Request) -> str | None:
