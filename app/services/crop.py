@@ -317,7 +317,7 @@ def crop_media(
         )[:2]
     actual_x, actual_y = max(0, actual_x), max(0, actual_y)
 
-    touched = {"lossless": lossless, "faces_kept": 0, "faces_dropped": 0}
+    touched = {"lossless": lossless, "faces_kept": 0, "faces_dropped": 0, "dropped_indexes": []}
 
     faces_file = Path(str(src) + ".faces.json")
     if faces_file.exists():
@@ -333,6 +333,8 @@ def crop_media(
                 moved = crop_bbox(box, actual_x, actual_y, new_w, new_h)
                 if moved is None:
                     touched["faces_dropped"] += 1
+                    if face.get("face_index") is not None:
+                        touched["dropped_indexes"].append(face["face_index"])
                     continue
                 face["bbox"] = moved
                 kept.append(face)

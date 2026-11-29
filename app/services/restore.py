@@ -188,6 +188,31 @@ def preserve_original(photos_root: Path, rel_path: str) -> str:
     return str(dst.relative_to(photos_root))
 
 
+def kept_tags_path(photos_root: Path, rel_path: str) -> Path:
+    """Tags a crop took off (the face went out of frame), kept beside the
+    original so going back can put them on again."""
+    return Path(str(original_path(photos_root, rel_path)) + ".tags.json")
+
+
+def keep_tags(photos_root: Path, rel_path: str, tags: list[dict]) -> None:
+    """Add TAGS to the kept list (a later crop may take off more)."""
+    import json
+    if not tags:
+        return
+    path = kept_tags_path(photos_root, rel_path)
+    have = json.loads(path.read_text()) if path.exists() else []
+    seen = {(t["person_id"], t["props"].get("face_index")) for t in have}
+    have += [t for t in tags if (t["person_id"], t["props"].get("face_index")) not in seen]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(have, indent=2, default=str))
+
+
+def take_kept_tags(photos_root: Path, rel_path: str) -> list[dict]:
+    import json
+    path = kept_tags_path(photos_root, rel_path)
+    return json.loads(path.read_text()) if path.exists() else []
+
+
 def original_path(photos_root: Path, rel_path: str) -> Path:
     """Where a photograph's original is kept: originals/ mirroring the archive."""
     return photos_root / ORIGINALS_DIR / rel_path.removeprefix("archive/")

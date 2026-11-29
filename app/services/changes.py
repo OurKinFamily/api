@@ -167,6 +167,19 @@ async def image_state(session, path: str) -> dict | None:
     return dict(rec["v"]) if rec else None
 
 
+async def record_tag(request: Request, path: str, why: str, tag: dict) -> None:
+    """A tag a picture edit took off or put back (crop / back to original).
+    Undone with "back to original", like the picture edit that caused it."""
+    who = {"person_id": tag["person_id"], "name": tag.get("name"),
+           "face_index": (tag.get("props") or {}).get("face_index")}
+    before, after = (who, None) if why == "cropped_out" else (None, who)
+    try:
+        await record(request, "tag", path, before, {**(after or {}), "why": why} if after else {"why": why})
+    except Exception as e:   # noqa: BLE001 — as record_image
+        logger.bind(event="change.not_recorded", path=path, field="tag").error(
+            "couldn't record a tag change: {}", e)
+
+
 async def record_image(request: Request, path: str, action: str, before: dict | None,
                        result: dict, **detail) -> None:
     after = {"action": action, "width": result.get("width"), "height": result.get("height"),

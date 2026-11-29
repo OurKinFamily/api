@@ -1221,7 +1221,10 @@ async def crop_media_endpoint(
             "SET m.width = $w, m.height = $h, m.media_version = $v",
             path=path, w=result["width"], h=result["height"], v=result["version"],
         )
+        removed = await _untag_cropped_out(session, path, result.get("dropped_indexes") or [])
     await history.record_image(request, path, "crop", before, result)
+    for t in removed:
+        await history.record_tag(request, path, "cropped_out", t)
 
     logger.bind(
         event="media.cropped",
@@ -1233,6 +1236,65 @@ async def crop_media_endpoint(
     ).info("media cropped")
 
     return result
+
+
+async def _untag_cropped_out(session, path: str, face_indexes: list[int]) -> list[dict]:
+    """A crop that cuts somebody out means they're no longer in the photo.
+
+    Their face-tied tags come off (so person pages, filters and counts stay
+    right without each having to know about crops), and are kept beside the
+    original so "back to original" puts them on again exactly as they were.
+    Tags not tied to a face (some old scans) can't be judged by a crop and
+    are left alone.
+    """
+    from app.services.restore import keep_tags
+    if not face_indexes:
+        return []
+    rows = await (await session.run(
+        """
+        MATCH (p:Person)-[r:APPEARS_IN]->(m:Media {path: $path})
+        WHERE r.face_index IN $idx
+        RETURN p.id AS person_id, p.name AS name, properties(r) AS props
+        """, path=path, idx=face_indexes)).data()
+    if not rows:
+        return []
+    keep_tags(settings.photos_root, path, rows)          # kept first, then removed
+    await session.run(
+        """
+        MATCH (:Person)-[r:APPEARS_IN]->(m:Media {path: $path})
+        WHERE r.face_index IN $idx
+        DELETE r
+        """, path=path, idx=face_indexes)
+    _forget_assigned_faces()
+    return rows
+
+
+async def _retag_from_original(session, path: str) -> list[dict]:
+    """Put back the tags crops took off. Then the kept list is cleared — they
+    are on the photo again, and a later crop keeps afresh."""
+    from app.services.restore import kept_tags_path, take_kept_tags
+    tags = take_kept_tags(settings.photos_root, path)
+    for t in tags:
+        await session.run(
+            """
+            MATCH (p:Person {id: $pid}), (m:Media {path: $path})
+            MERGE (p)-[r:APPEARS_IN {face_index: $props.face_index}]->(m)
+            SET r += $props
+            """, pid=t["person_id"], path=path, props=t["props"])
+    if tags:
+        kept_tags_path(settings.photos_root, path).unlink(missing_ok=True)
+        _forget_assigned_faces()
+    return tags
+
+
+def _forget_assigned_faces() -> None:
+    """The faces pages cache which faces are tagged for a minute; a tag that
+    changed here should show there now, not in a minute."""
+    try:
+        from app.routers import faces
+        faces._neo4j_assigned = None
+    except Exception:   # noqa: BLE001 — a cache, it heals itself anyway
+        pass
 
 
 @router.post("/media/original", dependencies=[require("CAN_RESTORE_ORIGINAL")])
@@ -1261,7 +1323,10 @@ async def back_to_original_endpoint(request: Request, path: str = Query(...)):
             "SET m.width = $w, m.height = $h, m.media_version = $v, m.restored = false",
             path=path, w=result["width"], h=result["height"], v=result["version"],
         )
+        retagged = await _retag_from_original(session, path)
     await history.record_image(request, path, "original", before, result)
+    for t in retagged:
+        await history.record_tag(request, path, "back_with_original", t)
     logger.bind(
         event="media.original_restored", path=path,
         width=result["width"], height=result["height"],
