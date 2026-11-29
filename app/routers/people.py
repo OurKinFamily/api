@@ -1,11 +1,34 @@
 import math
 import re
 import uuid
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from app.config import with_v
 from app.db.neo4j import get_session
-from app.deps import can, coarse, require
+from app.deps import can, coarse, is_owner_request, require
+from app.services import person_history
+
+
+def _clean(request: Request, props: dict) -> dict:
+    """A person as this asker may have them. A Social Security number is
+    the owner's alone, whatever anyone else may see about the person."""
+    if not is_owner_request(request) and not _legacy_owner(request):
+        props = {**props, "ssn": None}
+    return props
+
+
+def _legacy_owner(request: Request) -> bool:
+    # Before sessions: the owner's email. (A session owner is is_owner_request.)
+    from app.deps import current_user, is_admin_request
+    return current_user(request) is None and is_admin_request(request)
+
+
+def _may_find_people(request: Request) -> None:
+    """The name search: for seeing people, and for the pickers that tag or
+    link them (naming a face needs to find the name)."""
+    if not any(can(request, k) for k in ("CAN_VIEW_PEOPLE", "CAN_TAG_FACES",
+                                           "CAN_EDIT_RELATIONSHIPS", "CAN_EDIT_CONNECTIONS")):
+        raise HTTPException(403, "Not allowed")
 from app.log import logger
 from app.models.person import Person, PersonCreate, RelationshipAdd
 
@@ -29,8 +52,8 @@ class CoverSet(BaseModel):
 router = APIRouter(prefix="/people", tags=["people"])
 
 
-@router.get("/search")
-async def search_people(q: str, limit: int = 20):
+@router.get("/search", dependencies=[Depends(_may_find_people)])
+async def search_people(q: str, request: Request, limit: int = 20):
     async with get_session() as session:
         result = await session.run(
             """
@@ -42,10 +65,10 @@ async def search_people(q: str, limit: int = 20):
             q=q, limit=limit
         )
         records = await result.data()
-        return [Person(**r["p"]) for r in records]
+        return [Person(**_clean(request, r["p"])) for r in records]
 
 
-@router.get("/", response_model=list[Person])
+@router.get("/", response_model=list[Person], dependencies=[require("CAN_VIEW_PEOPLE")])
 async def list_people(request: Request, viewer_id: str | None = None):
     """People list. When we can tell who's viewing (their Cloudflare email maps
     to a Person, or an admin passes ?viewer_id to preview), the list is ordered
@@ -99,12 +122,12 @@ async def list_people(request: Request, viewer_id: str | None = None):
         # saves the client asking 523 separate questions to show a number it
         # already knows.
         return [
-            Person(**{**r["p"], "photo_count": r.get("photo_count")})
+            Person(**_clean(request, {**r["p"], "photo_count": r.get("photo_count")}))
             for r in records
         ]
 
 
-@router.get("/{person_id}/ancestors")
+@router.get("/{person_id}/ancestors", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def person_ancestors(person_id: str, generations: int = 5):
     """Somebody's ancestors, numbered for a pedigree chart.
 
@@ -170,7 +193,7 @@ async def person_ancestors(person_id: str, generations: int = 5):
     return {"generations": generations, "ancestors": sorted(people.values(), key=lambda p: p["slot"])}
 
 
-@router.get("/with-biography")
+@router.get("/with-biography", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def people_with_biography(request: Request):
     """Slim list of people who have a non-empty biography — for the Biographies
     index page. Declared before /{person_id} so it isn't captured as an id."""
@@ -192,7 +215,7 @@ async def people_with_biography(request: Request):
         return await result.data()
 
 
-@router.post("/", response_model=Person, status_code=201)
+@router.post("/", response_model=Person, status_code=201, dependencies=[require("CAN_ADD_PEOPLE")])
 async def create_person(data: PersonCreate, request: Request):
     async with get_session() as session:
         person_id = str(uuid.uuid4())
@@ -218,7 +241,12 @@ async def create_person(data: PersonCreate, request: Request):
             name=data.name,
             **_ctx(request),
         ).info("person created")
-        return Person(**record["p"])
+    # Recorded so the owner can see who added whom — no undo (Stephen's call:
+    # duplicates are tidied by hand).
+    from app.services import changes as history
+    await history.record(request, "person", person_id, None,
+                         {"action": "add", "name": data.name}, thing_type="person")
+    return Person(**_clean(request, record["p"]))
 
 
 class PersonUpdate(BaseModel):
@@ -241,9 +269,19 @@ class PersonUpdate(BaseModel):
     notes: str | None = None
 
 
-@router.patch("/{person_id}", response_model=Person)
+FACT_KEYS = [k for k in PersonUpdate.model_fields if k != "ssn"]
+
+
+@router.patch("/{person_id}", response_model=Person, dependencies=[require("CAN_EDIT_PEOPLE")])
 async def update_person(person_id: str, data: PersonUpdate, request: Request):
+    keys = FACT_KEYS + (["ssn"] if is_owner_request(request) or _legacy_owner(request) else [])
+    scope = {"kind": "props", "person": person_id, "keys": keys}
     async with get_session() as session:
+        before = await person_history.snapshot(session, scope)
+        if "ssn" not in keys:
+            # Only the owner sets an SSN; anyone else's edit keeps what's there.
+            rec = await (await session.run("MATCH (p:Person {id: $id}) RETURN p.ssn AS s", id=person_id)).single()
+            data.ssn = rec["s"] if rec else None
         result = await session.run(
             """
             MATCH (p:Person {id: $id})
@@ -272,16 +310,18 @@ async def update_person(person_id: str, data: PersonUpdate, request: Request):
         record = await result.single()
         if not record:
             raise HTTPException(404, "Person not found")
+        after = await person_history.snapshot(session, scope)
         logger.bind(
             event="person.updated",
             person_id=person_id,
             name=data.name,
             **_ctx(request),
         ).info("person updated")
-        return Person(**record["p"])
+    await person_history.record(request, person_id, "facts", scope, before, after, name=data.name)
+    return Person(**_clean(request, record["p"]))
 
 
-@router.get("/year-density")
+@router.get("/year-density", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def people_year_density(min_photos: int = Query(default=30, ge=1)):
     """Per-person yearly photo counts. Returns one row per person whose
     total >= min_photos: `[{id, name, known_as, avatar, total, points: [{year, count}]}]`.
@@ -311,7 +351,7 @@ async def people_year_density(min_photos: int = Query(default=30, ge=1)):
         return await res.data()
 
 
-@router.get("/timeline")
+@router.get("/timeline", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def people_timeline(min_photos: int = Query(default=30, ge=1)):
     """Per-person gantt rows across ALL photos: first / last timestamp +
     total photo count. Same row shape as /connection-timeline so the same
@@ -343,7 +383,7 @@ async def people_timeline(min_photos: int = Query(default=30, ge=1)):
         return await res.data()
 
 
-@router.get("/{person_id}", response_model=Person)
+@router.get("/{person_id}", response_model=Person, dependencies=[require("CAN_VIEW_PEOPLE")])
 async def get_person(person_id: str, request: Request):
     async with get_session() as session:
         result = await session.run(
@@ -359,10 +399,10 @@ async def get_person(person_id: str, request: Request):
         # The person otherwise stays fully visible (tree, photos, relationships).
         if props.get("bio_private") and not is_admin_request(request):
             props["biography"] = None
-        return Person(**props)
+        return Person(**_clean(request, props))
 
 
-@router.get("/{person_id}/connection-timeline")
+@router.get("/{person_id}/connection-timeline", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def connection_timeline(person_id: str, min_photos: int = Query(default=30, ge=1)):
     """For each other person who appears in ≥ min_photos with the subject,
     return the date range of their co-appearances and the photo count.
@@ -392,9 +432,28 @@ async def connection_timeline(person_id: str, min_photos: int = Query(default=30
         return await res.data()
 
 
-@router.post("/{person_id}/relationships", status_code=204)
+async def _family_scope(session, person_id: str, other_id: str) -> dict:
+    """Everything a relationship change between these two can touch: parent
+    and marriage links among them and the first person's parents (adding a
+    sibling links them to each parent)."""
+    rows = await (await session.run(
+        "MATCH (par:Person)-[:PARENT_OF]->(:Person {id: $id}) RETURN par.id AS id", id=person_id)).data()
+    ids = sorted({person_id, other_id, *(r["id"] for r in rows)})
+    return {"kind": "edges", "ids": ids, "types": ["PARENT_OF", "MARRIED_TO"]}
+
+
+async def _names(session, *ids) -> list:
+    rows = await (await session.run(
+        "MATCH (p:Person) WHERE p.id IN $ids RETURN p.id AS id, p.name AS n", ids=list(ids))).data()
+    by = {r["id"]: r["n"] for r in rows}
+    return [by.get(i) for i in ids]
+
+
+@router.post("/{person_id}/relationships", status_code=204, dependencies=[require("CAN_EDIT_RELATIONSHIPS")])
 async def add_relationship(person_id: str, body: RelationshipAdd, request: Request):
     async with get_session() as session:
+        scope = await _family_scope(session, person_id, body.target_id)
+        before = await person_history.snapshot(session, scope)
         # Verify both people exist
         check = await session.run(
             "MATCH (a:Person {id: $a}), (b:Person {id: $b}) RETURN count(*) AS n",
@@ -439,6 +498,11 @@ async def add_relationship(person_id: str, body: RelationshipAdd, request: Reque
 
         else:
             raise HTTPException(status_code=400, detail=f"Unknown relationship type: {body.rel_type}")
+        after = await person_history.snapshot(session, scope)
+        name, target_name = await _names(session, person_id, body.target_id)
+    await person_history.record(request, person_id, "relate", scope, before, after,
+                                name=name, target_name=target_name, rel_type=body.rel_type)
+    async with get_session() as session:
 
         logger.bind(
             event="relationship.created",
@@ -454,9 +518,11 @@ class RelationshipRemove(BaseModel):
     rel_type: str  # spouse, parent, child
 
 
-@router.delete("/{person_id}/relationships", status_code=204)
+@router.delete("/{person_id}/relationships", status_code=204, dependencies=[require("CAN_EDIT_RELATIONSHIPS")])
 async def remove_relationship(person_id: str, body: RelationshipRemove, request: Request):
     async with get_session() as session:
+        scope = await _family_scope(session, person_id, body.target_id)
+        before = await person_history.snapshot(session, scope)
         if body.rel_type == "spouse":
             await session.run(
                 "MATCH (a:Person {id: $a})-[r:MARRIED_TO]-(b:Person {id: $b}) DELETE r",
@@ -483,6 +549,11 @@ async def remove_relationship(person_id: str, body: RelationshipRemove, request:
             )
         else:
             raise HTTPException(400, f"Unknown rel_type: {body.rel_type}")
+        after = await person_history.snapshot(session, scope)
+        name, target_name = await _names(session, person_id, body.target_id)
+    await person_history.record(request, person_id, "unrelate", scope, before, after,
+                                name=name, target_name=target_name, rel_type=body.rel_type)
+    async with get_session() as session:
 
         logger.bind(
             event="relationship.deleted",
@@ -493,9 +564,11 @@ async def remove_relationship(person_id: str, body: RelationshipRemove, request:
         ).info("relationship deleted")
 
 
-@router.put("/{person_id}/avatar", status_code=204)
+@router.put("/{person_id}/avatar", status_code=204, dependencies=[require("CAN_SET_PORTRAIT")])
 async def set_avatar(person_id: str, body: AvatarSet, request: Request):
+    scope = {"kind": "props", "person": person_id, "keys": ["avatar"]}
     async with get_session() as session:
+        before = await person_history.snapshot(session, scope)
         result = await session.run(
             "MATCH (p:Person {id: $id}) SET p.avatar = $avatar RETURN p",
             id=person_id, avatar=body.crop_path
@@ -503,6 +576,10 @@ async def set_avatar(person_id: str, body: AvatarSet, request: Request):
         record = await result.single()
         if not record:
             raise HTTPException(status_code=404, detail="Person not found")
+        after = await person_history.snapshot(session, scope)
+    await person_history.record(request, person_id, "portrait", scope, before, after,
+                                name=record["p"].get("name"))
+    async with get_session() as session:
         logger.bind(
             event="person.avatar_updated",
             person_id=person_id,
@@ -511,11 +588,13 @@ async def set_avatar(person_id: str, body: AvatarSet, request: Request):
         ).info("avatar updated")
 
 
-@router.put("/{person_id}/cover", status_code=204)
+@router.put("/{person_id}/cover", status_code=204, dependencies=[require("CAN_SET_COVER")])
 async def set_cover(person_id: str, body: CoverSet, request: Request):
     """Set (or clear, with null) the cover_image used by PersonPage's hero
     banner. `position` controls vertical crop alignment: top / center / bottom."""
+    scope = {"kind": "props", "person": person_id, "keys": ["cover_image", "cover_position"]}
     async with get_session() as session:
+        before = await person_history.snapshot(session, scope)
         result = await session.run(
             "MATCH (p:Person {id: $id}) SET p.cover_image = $cover, p.cover_position = $pos RETURN p",
             id=person_id, cover=body.photo_path, pos=body.position,
@@ -523,6 +602,10 @@ async def set_cover(person_id: str, body: CoverSet, request: Request):
         record = await result.single()
         if not record:
             raise HTTPException(status_code=404, detail="Person not found")
+        after = await person_history.snapshot(session, scope)
+    await person_history.record(request, person_id, "cover", scope, before, after,
+                                name=record["p"].get("name"))
+    async with get_session() as session:
         logger.bind(
             event="person.cover_updated",
             person_id=person_id,
@@ -536,17 +619,31 @@ class BiographyBody(BaseModel):
     biography: str | None = None
 
 
-@router.put("/{person_id}/biography", status_code=204)
+@router.put("/{person_id}/biography", status_code=204, dependencies=[require("CAN_EDIT_BIOGRAPHIES")])
 async def set_biography(person_id: str, body: BiographyBody, request: Request):
     """Set (or clear, with null) the person's freeform markdown biography.
     Kept as its own endpoint so the general person-edit form can't wipe it."""
+    scope = {"kind": "props", "person": person_id, "keys": ["biography"]}
     async with get_session() as session:
+        # A private biography is the owner's alone: nobody else receives its
+        # text, so nobody else may write over it unseen.
+        if not (is_owner_request(request) or _legacy_owner(request)):
+            rec = await (await session.run("MATCH (p:Person {id: $id}) RETURN p.bio_private AS v",
+                                           id=person_id)).single()
+            if rec and rec["v"]:
+                raise HTTPException(403, "That biography is private.")
+        before = await person_history.snapshot(session, scope)
         result = await session.run(
-            "MATCH (p:Person {id: $id}) SET p.biography = $bio RETURN p.id AS id",
+            "MATCH (p:Person {id: $id}) SET p.biography = $bio RETURN p.id AS id, p.name AS name",
             id=person_id, bio=body.biography,
         )
-        if not await result.single():
+        rec = await result.single()
+        if not rec:
             raise HTTPException(status_code=404, detail="Person not found")
+        after = await person_history.snapshot(session, scope)
+    # The whole previous text is kept, so a rewrite can always be undone.
+    await person_history.record(request, person_id, "biography", scope, before, after, name=rec["name"])
+    async with get_session() as session:
         logger.bind(
             event="person.biography_updated",
             person_id=person_id,
@@ -561,7 +658,9 @@ class BioPrivateBody(BaseModel):
 @router.patch("/{person_id}/bio-private", status_code=204)
 async def set_bio_private(person_id: str, body: BioPrivateBody, request: Request):
     """Mark a person's biography private (hidden from family viewers) or public.
-    Admin-only — enforced by the write-lock middleware."""
+    Owner-only: private is the owner's alone, never grantable (AUTH-NOTES)."""
+    if not (is_owner_request(request) or _legacy_owner(request)):
+        raise HTTPException(403, "Only the owner can make something private.")
     async with get_session() as session:
         result = await session.run(
             "MATCH (p:Person {id: $id}) SET p.bio_private = $v RETURN p.id AS id",
@@ -585,11 +684,13 @@ class FaceAssign(BaseModel):
 class PhotoTag(BaseModel):
     photo_path: str
 
-@router.post("/{person_id}/photos", status_code=204)
+@router.post("/{person_id}/photos", status_code=204, dependencies=[require("CAN_TAG_FACES")])
 async def tag_photo(person_id: str, body: PhotoTag, request: Request):
     """Tag a person in a photo with no face bbox (manual addition when face
     extraction missed them). Creates APPEARS_IN without face_index/crop_path."""
+    scope = {"kind": "edges", "ids": [person_id], "types": ["APPEARS_IN"], "media": body.photo_path}
     async with get_session() as session:
+        before = await person_history.snapshot(session, scope)
         await session.run(
             """
             MATCH (person:Person {id: $person_id})
@@ -598,6 +699,11 @@ async def tag_photo(person_id: str, body: PhotoTag, request: Request):
             """,
             person_id=person_id, photo_path=body.photo_path,
         )
+        after = await person_history.snapshot(session, scope)
+        name, = await _names(session, person_id)
+    await person_history.record(request, person_id, "in_photo", scope, before, after,
+                                name=name, photo=body.photo_path)
+    async with get_session() as session:
         logger.bind(
             event="person.photo_tagged",
             person_id=person_id,
@@ -607,7 +713,7 @@ async def tag_photo(person_id: str, body: PhotoTag, request: Request):
         ).info("person tagged in photo")
 
 
-@router.post("/{person_id}/faces", status_code=204)
+@router.post("/{person_id}/faces", status_code=204, dependencies=[require("CAN_TAG_FACES")])
 async def assign_face(person_id: str, body: FaceAssign, request: Request):
     async with get_session() as session:
         await session.run(
@@ -643,7 +749,7 @@ async def assign_face(person_id: str, body: FaceAssign, request: Request):
             logger.warning(f"brain rebuild failed for {person_id}: {e}")
 
 
-@router.get("/{person_id}/faces")
+@router.get("/{person_id}/faces", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def get_faces(person_id: str):
     async with get_session() as session:
         result = await session.run(
@@ -816,7 +922,7 @@ def _decade_label(ts) -> str:
     return f"{(ts.year // 10) * 10}s"
 
 
-@router.get("/{person_id}/relationship")
+@router.get("/{person_id}/relationship", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def relationship_to_viewer(person_id: str, request: Request, viewer_id: str | None = None):
     """Viewer→subject English relationship line for the Person header.
 
@@ -1121,7 +1227,7 @@ def _decade_buckets(stills):
     return [(lbl, groups[lbl]) for lbl in sorted(groups, key=lambda l: int(l[:-1]))]
 
 
-@router.get("/{person_id}/life-stages")
+@router.get("/{person_id}/life-stages", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def life_stages(person_id: str):
     """For each age bucket (baby → seventies+), pick one representative
     photo of this person. Honors any locked override (LIFE_STAGE edge);
@@ -1154,7 +1260,7 @@ async def life_stages(person_id: str):
     return {"buckets": out}
 
 
-@router.get("/{person_id}/life-stages/{bucket}/candidates")
+@router.get("/{person_id}/life-stages/{bucket}/candidates", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def life_stage_candidates(person_id: str, bucket: str, limit: int = 24):
     """All candidate photos for one age bucket, sorted best-first.
     Drives the 'swap to a different one' UI."""
@@ -1215,7 +1321,7 @@ class LifeStageLockBody(BaseModel):
     path: str
 
 
-@router.put("/{person_id}/life-stages")
+@router.put("/{person_id}/life-stages", dependencies=[require("CAN_EDIT_LIFE_STAGES")])
 async def lock_life_stage(person_id: str, body: LifeStageLockBody, request: Request):
     """Pin one photo as the persisted representative for a bucket.
     Idempotent: replaces any existing lock for that bucket."""
@@ -1252,7 +1358,7 @@ async def lock_life_stage(person_id: str, body: LifeStageLockBody, request: Requ
     return {"ok": True}
 
 
-@router.delete("/{person_id}/life-stages/{bucket}", status_code=204)
+@router.delete("/{person_id}/life-stages/{bucket}", status_code=204, dependencies=[require("CAN_EDIT_LIFE_STAGES")])
 async def unlock_life_stage(person_id: str, bucket: str, request: Request):
     """Drop the lock on a bucket so it goes back to auto-pick."""
     async with get_session() as session:
@@ -1272,7 +1378,7 @@ async def unlock_life_stage(person_id: str, bucket: str, request: Request):
     ).info("life-stage unlocked")
 
 
-@router.get("/{person_id}/photos")
+@router.get("/{person_id}/photos", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def get_photos(person_id: str, request: Request, limit: int = 100, offset: int = 0):
     # Without CAN_VIEW_PHOTOS the person page still opens — just with no
     # photographs, rather than a hero full of images that would each 403.
@@ -1299,7 +1405,7 @@ async def get_photos(person_id: str, request: Request, limit: int = 100, offset:
         return {"total": total, "paths": [r["photo_path"] for r in records]}
 
 
-@router.get("/{person_id}/groups")
+@router.get("/{person_id}/groups", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def get_groups(person_id: str):
     async with get_session() as session:
         result = await session.run(
@@ -1321,7 +1427,7 @@ class ConnectionAdd(BaseModel):
     through_group_id: str | None = None
 
 
-@router.get("/{person_id}/connections")
+@router.get("/{person_id}/connections", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def get_connections(person_id: str):
     async with get_session() as session:
         result = await session.run(
@@ -1350,9 +1456,11 @@ async def get_connections(person_id: str):
     ]
 
 
-@router.post("/{person_id}/connections", status_code=204)
+@router.post("/{person_id}/connections", status_code=204, dependencies=[require("CAN_EDIT_CONNECTIONS")])
 async def add_connection(person_id: str, body: ConnectionAdd, request: Request):
+    scope = {"kind": "edges", "ids": sorted({person_id, body.target_id}), "types": ["KNOWS"]}
     async with get_session() as session:
+        before = await person_history.snapshot(session, scope)
         check = await session.run(
             "MATCH (a:Person {id: $a}), (b:Person {id: $b}) RETURN count(*) AS n",
             a=person_id, b=body.target_id,
@@ -1376,6 +1484,11 @@ async def add_connection(person_id: str, body: ConnectionAdd, request: Request):
             context=body.context, since=body.since,
             gid=body.through_group_id,
         )
+        after = await person_history.snapshot(session, scope)
+        name, target_name = await _names(session, person_id, body.target_id)
+    await person_history.record(request, person_id, "connect", scope, before, after,
+                                name=name, target_name=target_name)
+    async with get_session() as session:
         logger.bind(
             event="connection.created",
             person_id=person_id,
@@ -1386,9 +1499,11 @@ async def add_connection(person_id: str, body: ConnectionAdd, request: Request):
         ).info("connection created")
 
 
-@router.delete("/{person_id}/connections/{other_id}", status_code=204)
+@router.delete("/{person_id}/connections/{other_id}", status_code=204, dependencies=[require("CAN_EDIT_CONNECTIONS")])
 async def remove_connection(person_id: str, other_id: str, request: Request):
+    scope = {"kind": "edges", "ids": sorted({person_id, other_id}), "types": ["KNOWS"]}
     async with get_session() as session:
+        before = await person_history.snapshot(session, scope)
         await session.run(
             """
             MATCH (a:Person {id: $a})-[r:KNOWS]-(b:Person {id: $b})
@@ -1396,6 +1511,11 @@ async def remove_connection(person_id: str, other_id: str, request: Request):
             """,
             a=person_id, b=other_id,
         )
+        after = await person_history.snapshot(session, scope)
+        name, target_name = await _names(session, person_id, other_id)
+    await person_history.record(request, person_id, "disconnect", scope, before, after,
+                                name=name, target_name=target_name)
+    async with get_session() as session:
         logger.bind(
             event="connection.deleted",
             person_id=person_id,
@@ -1404,7 +1524,7 @@ async def remove_connection(person_id: str, other_id: str, request: Request):
         ).info("connection deleted")
 
 
-@router.get("/{person_id}/travel/points", dependencies=[require("CAN_VIEW_MAP")])
+@router.get("/{person_id}/travel/points", dependencies=[require("CAN_VIEW_MAP"), require("CAN_VIEW_TRAVEL"), require("CAN_VIEW_PEOPLE")])
 async def get_person_travel_points(person_id: str, request: Request):
     async with get_session() as session:
         result = await session.run(
@@ -1423,7 +1543,7 @@ async def get_person_travel_points(person_id: str, request: Request):
     return {"points": points}
 
 
-@router.get("/{person_id}/relatives")
+@router.get("/{person_id}/relatives", dependencies=[require("CAN_VIEW_PEOPLE")])
 async def get_relatives(person_id: str):
     async with get_session() as session:
         result = await session.run(

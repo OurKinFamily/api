@@ -37,7 +37,7 @@ class World:
         async def apply(session, path, field, value):
             self.graph[(path, field)] = dict(value)
 
-        def insert(thing_id, field, before, after, by_user, by_email, batch_id, undoes):
+        def insert(thing_id, field, before, after, by_user, by_email, batch_id, undoes, thing_type="photo"):
             if self.fail_insert:
                 raise RuntimeError("users db down")
             self.rows.append(dict(id=len(self.rows) + 1, thing_type="photo", thing_id=thing_id,

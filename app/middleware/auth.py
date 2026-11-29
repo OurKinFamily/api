@@ -62,11 +62,18 @@ ENTITLED_WRITES = {
     ("POST", "/face-tags/tag"), ("POST", "/face-tags/untag"),     # app/routers/face_tags.py
     ("POST", "/face-tags/dismiss"), ("POST", "/face-tags/undismiss"),
     ("POST", "/face-tags/reject"),
+    ("POST", "/people/"), ("POST", "/people"),                      # CAN_ADD_PEOPLE
 }
+# People changes carry the person's id in the path; each endpoint checks its
+# own flag (app/routers/people.py).
 # Same promise, for paths that carry an id: POST /changes/<id>/undo and
 # /changes/batch/<id>/undo check CAN_UNDO_OWN_CHANGES / CAN_UNDO_ANY_CHANGE.
 ENTITLED_WRITE_PATTERNS = (
     ("POST", re.compile(r"^/changes/(\d+|batch/[0-9a-f]{12})/undo$")),
+    ("PATCH", re.compile(r"^/people/[^/]+$")),                                  # CAN_EDIT_PEOPLE
+    ("POST", re.compile(r"^/people/[^/]+/(relationships|connections|photos|faces)$")),
+    ("DELETE", re.compile(r"^/people/[^/]+/(relationships|connections/[^/]+)$")),
+    ("PUT", re.compile(r"^/people/[^/]+/(avatar|cover|biography)$")),
 )
 
 

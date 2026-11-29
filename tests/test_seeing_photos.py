@@ -35,7 +35,7 @@ async def _get(path):
 @pytest.fixture
 def no_photos(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "photos_root", tmp_path)
-    _as(monkeypatch, {"CAN_OPEN_PEOPLE": None})
+    _as(monkeypatch, {"CAN_OPEN_PEOPLE": None, "CAN_VIEW_PEOPLE": "all"})
 
 
 @pytest.fixture
@@ -214,9 +214,10 @@ async def test_with_exact_locations_the_detail_keeps_the_spot(detail, monkeypatc
 ])
 async def test_map_pins_are_blurred_without_exact_locations(monkeypatch, module, path):
     _graph_returning(monkeypatch, module, ROWS)
-    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_MAP": None})
+    seeing = {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_MAP": None, "CAN_VIEW_PEOPLE": "all", "CAN_VIEW_TRAVEL": "all"}
+    _as(monkeypatch, seeing)
     assert (await _get(path)).json()["points"] == [[42.82, -71.06, "archive/2026/11/a.jpg"]]
-    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_MAP": None, "CAN_VIEW_EXACT_LOCATIONS": "all"})
+    _as(monkeypatch, {**seeing, "CAN_VIEW_EXACT_LOCATIONS": "all"})
     assert (await _get(path)).json()["points"] == [[42.816331, -71.064021, "archive/2026/11/a.jpg"]]
 
 

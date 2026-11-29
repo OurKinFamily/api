@@ -116,23 +116,27 @@ def _who(request: Request) -> tuple[str | None, str | None]:
     return (str(user["id"]) if user else None), (user["email"] if user else current_email(request))
 
 
-def _insert(thing_id, field, before, after, by_user, by_email, batch_id, undoes) -> int:
+def _insert(thing_id, field, before, after, by_user, by_email, batch_id, undoes,
+            thing_type: str = "photo") -> int:
     from app.db.users import tx
     with tx() as cur:
         cur.execute(
             "INSERT INTO changes (thing_type, thing_id, field, before_value, after_value,"
             " by_user, by_email, batch_id, undoes, created_by)"
-            " VALUES ('photo', %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-            (thing_id, field, json.dumps(before), json.dumps(after),
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (thing_type, thing_id, field, json.dumps(before, default=str), json.dumps(after, default=str),
              by_user, by_email, batch_id, undoes, by_user))
         return cur.lastrowid
 
 
 async def record(request: Request, field: str, path: str, before, after,
-                 batch_id: str | None = None, undoes: int | None = None) -> int:
+                 batch_id: str | None = None, undoes: int | None = None,
+                 thing_type: str = "photo") -> int:
+    """PATH is the thing's id — a photo's path, or a person's id with
+    thing_type='person'."""
     by_user, by_email = _who(request)
     return await run_in_threadpool(_insert, path, field, before, after,
-                                   by_user, by_email, batch_id, undoes)
+                                   by_user, by_email, batch_id, undoes, thing_type)
 
 
 async def record_or_put_back(request: Request, session, field: str, path: str,

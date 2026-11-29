@@ -60,7 +60,9 @@ async def list_changes(request: Request, photo: str | None = None, by_user: str 
     rows = await run_in_threadpool(log_.for_thing if photo else log_.by_user, photo or by_user)
     await _names(rows)
     for r in rows:
-        r["can_undo"] = (not r["undone_by"] and (r["field"] in log_.FIELDS or r["field"] == "face")
+        r["can_undo"] = (not r["undone_by"]
+                         and (r["field"] in log_.FIELDS or r["field"] == "face"
+                              or (r["field"] == "person" and (r["after"] or {}).get("scope")))
                          and _may_undo(request, r))
     return {"changes": rows}
 
@@ -69,11 +71,14 @@ async def _undo(request: Request, ch: dict, batch_id: str | None = None) -> dict
     """Put CH back. Raises 409 if already undone or changed since."""
     if ch["undone_by"]:
         raise HTTPException(409, "That change has already been undone.")
-    if ch["field"] == "face":
+    if ch["field"] in ("face", "person"):
         if not _may_undo(request, ch):
             raise HTTPException(403, "Not allowed")
-        from app.routers import face_tags
-        return await face_tags.undo(ch, request, batch_id)
+        if ch["field"] == "face":
+            from app.routers import face_tags
+            return await face_tags.undo(ch, request, batch_id)
+        from app.services import person_history
+        return await person_history.undo(ch, request, batch_id)
     if ch["field"] not in log_.FIELDS:
         if (ch.get("after") or {}).get("action") == "delete":
             raise HTTPException(409, "A deleted photo is brought back from Admin → Trash.")
