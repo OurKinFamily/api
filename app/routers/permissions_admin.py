@@ -88,9 +88,15 @@ async def catalog(request: Request):
 # ── Roles ───────────────────────────────────────────────────────────────────
 
 def _role_row(cur, ident: str):
-    cur.execute("SELECT id, name, description FROM roles WHERE deleted_at IS NULL"
+    cur.execute("SELECT id, name, description, builtin FROM roles WHERE deleted_at IS NULL"
                 " AND (id = %s OR LOWER(name) = LOWER(%s))", (ident, ident))
     return cur.fetchone()
+
+
+def _assignable(r) -> None:
+    """Everyone is every account's already — it can't be given or taken away."""
+    if r and r.get("builtin") == "everyone":
+        raise HTTPException(409, "Everyone has this role already — it can't be added or removed.")
 
 
 @router.get("/roles")
@@ -100,10 +106,11 @@ async def list_roles(request: Request):
     def work():
         with tx() as cur:
             cur.execute("""
-                SELECT r.id, r.name, r.description,
+                SELECT r.id, r.name, r.description, r.builtin,
                        (SELECT COUNT(*) FROM role_entitlements re
                          WHERE re.role_id = r.id AND re.deleted_at IS NULL) AS grants
-                  FROM roles r WHERE r.deleted_at IS NULL ORDER BY r.name""")
+                  FROM roles r WHERE r.deleted_at IS NULL
+                 ORDER BY r.builtin IS NULL, r.name""")
             roles = cur.fetchall()
             cur.execute("""
                 SELECT ur.role_id, u.id AS user_id, u.person_id FROM user_roles ur
@@ -120,6 +127,8 @@ async def list_roles(request: Request):
         mine = [m for m in members if m["role_id"] == r["id"]]
         out.append({"id": str(r["id"]), "name": r["name"], "description": r["description"] or "",
                     "grants": r["grants"], "total": total,
+                    # Everyone: every account has it; no member list to manage.
+                    "everyone": r["builtin"] == "everyone",
                     "members": [{"user_id": str(m["user_id"]),
                                  "name": (people.get(m["person_id"]) or {}).get("name", "?"),
                                  "avatar": (people.get(m["person_id"]) or {}).get("avatar")} for m in mine]})
@@ -257,9 +266,14 @@ async def user_permissions(user_id: str, request: Request):
                         " WHERE ur.user_id = %s AND ur.deleted_at IS NULL AND r.deleted_at IS NULL"
                         " ORDER BY r.name", (user_id,))
             roles = cur.fetchall()
+            # Everyone's grants count for every account, beside their own roles.
+            cur.execute("SELECT id, name FROM roles WHERE builtin = 'everyone' AND deleted_at IS NULL")
+            everyone = cur.fetchall()
             cur.execute("SELECT re.role_id, re.entitlement, re.scope FROM role_entitlements re"
-                        " JOIN user_roles ur ON ur.role_id = re.role_id AND ur.user_id = %s AND ur.deleted_at IS NULL"
-                        " WHERE re.deleted_at IS NULL", (user_id,))
+                        " JOIN roles r ON r.id = re.role_id AND r.deleted_at IS NULL"
+                        " WHERE re.deleted_at IS NULL AND (r.builtin = 'everyone' OR EXISTS ("
+                        "   SELECT 1 FROM user_roles ur WHERE ur.role_id = re.role_id"
+                        "      AND ur.user_id = %s AND ur.deleted_at IS NULL))", (user_id,))
             role_grants = cur.fetchall()
             cur.execute("SELECT entitlement, mode, scope FROM user_overrides WHERE user_id = %s"
                         " AND deleted_at IS NULL", (user_id,))
@@ -273,10 +287,10 @@ async def user_permissions(user_id: str, request: Request):
                 cur.execute("SELECT filter_id, person_id FROM user_filter_people WHERE filter_id IN ("
                             + ",".join(["%s"] * len(ids)) + ")", ids)
                 picks = cur.fetchall()
-        return roles, role_grants, overrides, filters, picks
-    roles, role_grants, overrides, filters, picks = await run_in_threadpool(work)
+        return roles, everyone, role_grants, overrides, filters, picks
+    roles, everyone, role_grants, overrides, filters, picks = await run_in_threadpool(work)
     people = await _people({p["person_id"] for p in picks})
-    names = {str(r["id"]): r["name"] for r in roles}
+    names = {str(r["id"]): r["name"] for r in list(roles) + list(everyone)}
     return {
         "roles": [{"id": str(r["id"]), "name": r["name"]} for r in roles],
         # first role (alphabetically) that grants a flag is the one shown as its source
@@ -302,6 +316,7 @@ async def add_user_role(user_id: str, role_id: str, request: Request):
             r = _role_row(cur, role_id)
             if not r:
                 raise HTTPException(404, "No such role.")
+            _assignable(r)
             cur.execute("INSERT INTO user_roles (user_id, role_id, created_by, updated_by) VALUES (%s, %s, %s, %s)"
                         " ON DUPLICATE KEY UPDATE deleted_at = NULL, updated_by = VALUES(updated_by)",
                         (user_id, r["id"], me["id"], me["id"]))
@@ -321,6 +336,7 @@ async def remove_user_role(user_id: str, role_id: str, request: Request):
             r = _role_row(cur, role_id)
             if not r:
                 raise HTTPException(404, "No such role.")
+            _assignable(r)
             cur.execute("UPDATE user_roles SET deleted_at = NOW(6), updated_by = %s"
                         " WHERE user_id = %s AND role_id = %s AND deleted_at IS NULL", (me["id"], user_id, r["id"]))
             if cur.rowcount:
