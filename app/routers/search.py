@@ -14,6 +14,7 @@ from datetime import datetime
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
+from app.deps import require
 from app.db.neo4j import get_session
 from app.log import logger as log
 from app.services import search as svc
@@ -34,7 +35,7 @@ class SearchBody(BaseModel):
     history: list[SearchTurn] = Field(default_factory=list)
 
 
-@router.post("")
+@router.post("", dependencies=[require("CAN_SEARCH")])
 async def search(body: SearchBody, request: Request):
     q = body.q.strip()
     t0 = time.time()

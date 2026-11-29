@@ -277,3 +277,13 @@ async def test_with_faces_they_come_back(detail, monkeypatch):
     _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_FACES": "all"})
     d = (await _get("/gallery/detail?path=archive/2020/01/a.jpg")).json()
     assert d["people"][0]["name"] == "Cayce" and d["face_count"] == 3
+
+
+# ── CAN_SEARCH ─────────────────────────────────────────────────────────────
+
+async def test_without_search_the_question_is_refused(monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t",
+                           cookies={"ourkin_session": "x"}) as c:
+        r = await c.post("/search", json={"q": "Henry at the lake"})
+    assert r.status_code == 403
