@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     require_own_auth: bool = False
     # Where links in emails point (invites, password resets).
     app_base_url: str = "http://localhost:5173"
+    # Outbound email (app.services.email). No key = log instead of send.
+    resend_api_key: str | None = None
+    email_from: str = "Stephen Young <stephen@ourkin.family>"
+    email_reply_to: str | None = None     # set in env files only (public repo)
 
     class Config:
         env_file = ".env"
