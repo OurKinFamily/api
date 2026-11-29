@@ -152,6 +152,32 @@ async def record_or_put_back(request: Request, session, field: str, path: str,
 NOT_RECORDED = HTTPException(503, "Couldn't keep a history of that change, so it wasn't made.")
 
 
+# ── image edits: rotate, crop, tone, repair, back to original ────────────────
+# Recorded so the history says who changed a picture and when. They aren't
+# undone one step at a time — "back to original" undoes them all, from the
+# copy kept under originals/ — so there is nothing to put back if the row
+# fails; that is logged as an error instead of refusing an edit already made.
+
+IMAGE_STATE = """MATCH (m:Media {path: $path})
+                 RETURN {width: m.width, height: m.height, version: m.media_version} AS v"""
+
+
+async def image_state(session, path: str) -> dict | None:
+    rec = await (await session.run(IMAGE_STATE, path=path)).single()
+    return dict(rec["v"]) if rec else None
+
+
+async def record_image(request: Request, path: str, action: str, before: dict | None,
+                       result: dict, **detail) -> None:
+    after = {"action": action, "width": result.get("width"), "height": result.get("height"),
+             "version": result.get("version"), **detail}
+    try:
+        await record(request, "image", path, before, after)
+    except Exception as e:   # noqa: BLE001 — see block comment
+        logger.bind(event="change.not_recorded", path=path, field="image").error(
+            "couldn't record an image edit: {}", e)
+
+
 # ── reading the log ──────────────────────────────────────────────────────────
 
 def _iso(dt):

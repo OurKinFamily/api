@@ -886,12 +886,14 @@ async def rotate_media_endpoint(
 
     # The graph carries display dimensions, which have just swapped.
     async with get_session() as session:
+        before = await history.image_state(session, path)
         await session.run(
             "MATCH (m:Media {path: $path}) "
             "SET m.width = $w, m.height = $h, m.media_version = $v",
             path=path, w=result["width"], h=result["height"],
             v=result["version"],
         )
+    await history.record_image(request, path, "rotate", before, result, degrees=degrees)
 
     logger.bind(
         event="media.rotated",
@@ -1087,11 +1089,13 @@ async def restore_apply(request: Request, path: str = Query(...)):
         raise HTTPException(500, f"could not apply: {e}")
 
     async with get_session() as session:
+        before = await history.image_state(session, path)
         await session.run(
             "MATCH (m:Media {path: $path}) "
             "SET m.width = $w, m.height = $h, m.media_version = $v, m.restored = true",
             path=path, w=result["width"], h=result["height"], v=result["version"],
         )
+    await history.record_image(request, path, "repair", before, result)
 
     logger.bind(
         event="media.restored", path=path,
@@ -1140,10 +1144,13 @@ async def adjust_tone(
         raise HTTPException(500, f"could not adjust: {e}")
 
     async with get_session() as session:
+        before = await history.image_state(session, path)
         await session.run(
             "MATCH (m:Media {path: $path}) SET m.media_version = $v",
             path=path, v=result["version"],
         )
+    await history.record_image(request, path, "tone", before, result,
+                               shadows=shadows, midtones=midtones, highlights=highlights)
 
     logger.bind(
         event="media.toned", path=path,
@@ -1208,11 +1215,13 @@ async def crop_media_endpoint(
         raise HTTPException(500, f"could not crop: {e}")
 
     async with get_session() as session:
+        before = await history.image_state(session, path)
         await session.run(
             "MATCH (m:Media {path: $path}) "
             "SET m.width = $w, m.height = $h, m.media_version = $v",
             path=path, w=result["width"], h=result["height"], v=result["version"],
         )
+    await history.record_image(request, path, "crop", before, result)
 
     logger.bind(
         event="media.cropped",
@@ -1223,6 +1232,42 @@ async def crop_media_endpoint(
         request_id=getattr(request.state, "request_id", None),
     ).info("media cropped")
 
+    return result
+
+
+@router.post("/media/original", dependencies=[require("CAN_RESTORE_ORIGINAL")])
+async def back_to_original_endpoint(request: Request, path: str = Query(...)):
+    """Put back the photograph as it was before anybody cropped, toned or
+    repaired it — the copy kept under originals/ on the first such edit.
+    Pixels, face boxes and dimensions go back; a place or caption set since
+    stays. Recorded in the change log as an image edit."""
+    from app.services.restore import back_to_original
+    try:
+        result = back_to_original(
+            settings.photos_root, path,
+            thumbs_root=settings.photos_root / "__thumbs",
+            cache_roots=(Path("/tmp/thumbs"), Path("/tmp/medium")),
+        )
+    except FileNotFoundError:
+        raise HTTPException(404, "No original has been kept for this photo.")
+    except Exception as e:
+        log.warning(f"back to original failed for {path!r}: {e}")
+        raise HTTPException(500, f"could not put the original back: {e}")
+
+    async with get_session() as session:
+        before = await history.image_state(session, path)
+        await session.run(
+            "MATCH (m:Media {path: $path}) "
+            "SET m.width = $w, m.height = $h, m.media_version = $v, m.restored = false",
+            path=path, w=result["width"], h=result["height"], v=result["version"],
+        )
+    await history.record_image(request, path, "original", before, result)
+    logger.bind(
+        event="media.original_restored", path=path,
+        width=result["width"], height=result["height"],
+        by=getattr(request.state, "user_email", None),
+        request_id=getattr(request.state, "request_id", None),
+    ).info("original put back")
     return result
 
 

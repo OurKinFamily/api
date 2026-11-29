@@ -60,7 +60,8 @@ async def list_changes(request: Request, photo: str | None = None, by_user: str 
     rows = await run_in_threadpool(log_.for_thing if photo else log_.by_user, photo or by_user)
     await _names(rows)
     for r in rows:
-        r["can_undo"] = not r["undone_by"] and _may_undo(request, r)
+        r["can_undo"] = (not r["undone_by"] and r["field"] in log_.FIELDS
+                         and _may_undo(request, r))
     return {"changes": rows}
 
 
@@ -68,6 +69,8 @@ async def _undo(request: Request, ch: dict, batch_id: str | None = None) -> dict
     """Put CH back. Raises 409 if already undone or changed since."""
     if ch["undone_by"]:
         raise HTTPException(409, "That change has already been undone.")
+    if ch["field"] not in log_.FIELDS:
+        raise HTTPException(409, "Picture edits are undone with “Back to original”, which undoes them all.")
     if not _may_undo(request, ch):
         raise HTTPException(403, "Not allowed")
     path, field = ch["thing_id"], ch["field"]

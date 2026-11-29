@@ -228,3 +228,33 @@ def test_undo_paths_are_the_only_new_writes_let_through():
     rx = ENTITLED_WRITE_PATTERNS[0][1]
     assert rx.match("/changes/12/undo") and rx.match("/changes/batch/abcdef012345/undo")
     assert not rx.match("/changes/12") and not rx.match("/changes/12/undo/x")
+
+
+# ── image edits ──────────────────────────────────────────────────────────────
+
+async def test_a_picture_edit_points_to_back_to_original(world, monkeypatch):
+    cid = world._insert(PATH, "image", {"width": 640}, {"action": "crop", "width": 320},
+                        "u-bob", None, None, None)
+    _as(monkeypatch, "u-bob", {"CAN_UNDO_OWN_CHANGES": None, "CAN_VIEW_HISTORY": None})
+    r = await _post(f"/changes/{cid}/undo")
+    assert r.status_code == 409 and "Back to original" in r.json()["detail"]
+    rows = (await _get(f"/changes?photo={PATH}")).json()["changes"]
+    assert rows[0]["can_undo"] is False
+
+
+async def test_record_image_never_fails_the_edit(world, monkeypatch):
+    world.fail_insert = True
+    await log_.record_image(_Req(), PATH, "crop", {"width": 640}, {"width": 320, "height": 240, "version": 1})
+    assert world.rows == []                       # logged as an error, edit stands
+
+
+async def test_back_to_original_needs_its_flag_and_an_original(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "photos_root", tmp_path)
+    _as(monkeypatch, "u-bob", {"CAN_VIEW_PHOTOS": "all"})
+    assert (await _post("/gallery/media/original?path=archive/a.jpg")).status_code == 403
+    monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
+    monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
+        "id": "u-owner", "email": "o@example.com", "is_owner": True, "person_id": "p",
+        "entitlements": {"CAN_VIEW_PHOTOS": "all", "CAN_RESTORE_ORIGINAL": None}})
+    r = await _post("/gallery/media/original?path=archive/a.jpg")
+    assert r.status_code == 404 and "No original" in r.json()["detail"]

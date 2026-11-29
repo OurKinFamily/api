@@ -171,13 +171,69 @@ def preserve_original(photos_root: Path, rel_path: str) -> str:
 
     Never overwrites: restore a photograph twice and the copy kept is the one
     that came off the scanner, not the first restoration.
+
+    Since 2026-11-29 crop and tone keep one too (Stephen: "we don't need to
+    back up every change, just the original"), and the face boxes are kept
+    beside it — a crop moves and drops faces, a restoration rescales them, and
+    back_to_original needs the boxes that matched these pixels.
     """
     src = photos_root / rel_path
-    dst = photos_root / ORIGINALS_DIR / rel_path.removeprefix("archive/")
+    dst = original_path(photos_root, rel_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not dst.exists():
         shutil.copy2(src, dst)
+        faces = Path(str(src) + ".faces.json")
+        if faces.exists():
+            shutil.copy2(faces, Path(str(dst) + ".faces.json"))
     return str(dst.relative_to(photos_root))
+
+
+def original_path(photos_root: Path, rel_path: str) -> Path:
+    """Where a photograph's original is kept: originals/ mirroring the archive."""
+    return photos_root / ORIGINALS_DIR / rel_path.removeprefix("archive/")
+
+
+def back_to_original(photos_root: Path, rel_path: str, *, thumbs_root=None, cache_roots=None) -> dict:
+    """Put the kept original back — undoing every crop, tone and restoration.
+
+    The pixels, the face boxes that match them, and the dimensions in the
+    sidecar go back. Nothing else in the sidecar is touched, so a place or
+    caption set since survives. The original stays kept: it is still the
+    original, and going back twice is harmless.
+
+    Face boxes come from the copy kept beside the original. Originals kept
+    before that copy existed (restorations and tone changes before
+    2026-11-29) never moved faces except by scaling, so the current boxes are
+    scaled back instead.
+    """
+    from PIL import Image, ImageOps
+
+    from app.services.rotate import clear_derived_caches
+
+    src = photos_root / rel_path
+    orig = original_path(photos_root, rel_path)
+    if not orig.is_file():
+        raise FileNotFoundError("no original kept for this photograph")
+    with Image.open(src) as im:
+        cur_w, cur_h = ImageOps.exif_transpose(im).size
+    with Image.open(orig) as im:
+        w, h = ImageOps.exif_transpose(im).size
+
+    # copy2 brings back the original's own modification time too — for a
+    # photograph with no EXIF date, the file's date is the only one it has.
+    shutil.copy2(orig, src)
+    kept_faces = Path(str(orig) + ".faces.json")
+    if kept_faces.exists():
+        shutil.copy2(kept_faces, Path(str(src) + ".faces.json"))
+    else:
+        _rescale_faces(src, w / cur_w, h / cur_h)
+    _update_sidecar(src, w, h)
+    clear_derived_caches(rel_path, thumbs_root, cache_roots)
+    try:
+        version = int(src.stat().st_mtime)
+    except OSError:
+        version = 0
+    return {"width": w, "height": h, "version": version}
 
 
 def _rescale_faces(src: Path, scale_x: float, scale_y: float) -> int:
