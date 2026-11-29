@@ -34,3 +34,13 @@ async def test_each_picture_edit_needs_its_own_flag(monkeypatch, method, path, f
                            cookies={"ourkin_session": "x"}) as c:
         r = await c.request(method, path)
     assert r.status_code == 403 and r.json()["detail"] == "Not allowed"
+
+
+async def test_uploading_needs_its_flag(monkeypatch):
+    _as(monkeypatch, {})
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t",
+                           cookies={"ourkin_session": "x"}) as c:
+        r = await c.post("/gallery/upload", files={"files": ("a.jpg", b"x", "image/jpeg")})
+        s = await c.get("/gallery/upload/abc")
+    assert r.status_code == 403 and r.json()["detail"] == "Not allowed"
+    assert s.status_code == 403

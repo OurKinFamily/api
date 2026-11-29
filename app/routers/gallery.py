@@ -361,7 +361,7 @@ async def media_counts(
     }
 
 
-@router.post("/upload", status_code=202)
+@router.post("/upload", status_code=202, dependencies=[require("CAN_UPLOAD")])
 async def upload_media(
     request: Request,
     files: list[UploadFile] = File(...),
@@ -391,7 +391,7 @@ async def upload_media(
     return upload_svc.public_job(job)
 
 
-@router.get("/upload/{job_id}")
+@router.get("/upload/{job_id}", dependencies=[require("CAN_UPLOAD")])
 async def upload_status(job_id: str):
     """Poll a running/finished upload job for per-file status + readiness."""
     job = upload_svc.load_job(job_id)
