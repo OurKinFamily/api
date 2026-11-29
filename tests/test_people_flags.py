@@ -13,7 +13,7 @@ def _as(monkeypatch, ents, owner=False):
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
         "id": "u1", "email": "x@example.com", "is_owner": owner, "person_id": "p1",
-        "entitlements": ents})
+        "grants": {"everything"}, "entitlements": ents})
 
 
 async def _call(method, path, body=None):

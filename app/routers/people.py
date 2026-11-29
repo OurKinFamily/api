@@ -7,6 +7,7 @@ from app.config import with_v
 from app.db.neo4j import get_session
 from app.deps import can, coarse, is_owner_request, require
 from app.services import person_history
+from app.auth.scope import can_see_person, people_where, photo_where, scope_people
 
 
 def _clean(request: Request, props: dict) -> dict:
@@ -49,20 +50,35 @@ class CoverSet(BaseModel):
     photo_path: str | None = None  # null = clear cover, fall back to random
     position:   str | None = None  # 'top' | 'center' | 'bottom' (default center)
 
-router = APIRouter(prefix="/people", tags=["people"])
+async def _person_in_scope(request: Request) -> None:
+    """Every /people/{person_id}/… route: outside their scope, a person
+    doesn't exist for them (app.auth.scope)."""
+    pid = request.path_params.get("person_id")
+    if pid and not can_see_person(request, pid):
+        raise HTTPException(status_code=404, detail="Person not found")
+
+
+def _in_scope(request: Request, rows: list, key=lambda r: r["p"]["id"]) -> list:
+    ids = scope_people(request)
+    return rows if ids is None else [r for r in rows if key(r) in ids]
+
+
+router = APIRouter(prefix="/people", tags=["people"], dependencies=[Depends(_person_in_scope)])
 
 
 @router.get("/search", dependencies=[Depends(_may_find_people)])
 async def search_people(q: str, request: Request, limit: int = 20):
+    sc, sp = people_where(request, "p")
     async with get_session() as session:
         result = await session.run(
-            """
+            f"""
             MATCH (p:Person)
-            WHERE toLower(p.name) CONTAINS toLower($q)
-               OR toLower(coalesce(p.known_as, '')) CONTAINS toLower($q)
+            WHERE (toLower(p.name) CONTAINS toLower($q)
+               OR toLower(coalesce(p.known_as, '')) CONTAINS toLower($q))
+              {"AND " + sc if sc else ""}
             RETURN p ORDER BY p.name LIMIT $limit
             """,
-            q=q, limit=limit
+            q=q, limit=limit, **sp
         )
         records = await result.data()
         return [Person(**_clean(request, r["p"])) for r in records]
@@ -117,7 +133,9 @@ async def list_people(request: Request, viewer_id: str | None = None):
                 RETURN p, photo_count ORDER BY photo_count DESC, p.name
                 """
             )
-        records = await result.data()
+        # Only the people in their scope. Each one's photo_count stays true:
+        # every photo of an in-scope person is in scope.
+        records = _in_scope(request, await result.data())
         # photo_count is counted to order the list either way; returning it
         # saves the client asking 523 separate questions to show a number it
         # already knows.
@@ -212,7 +230,7 @@ async def people_with_biography(request: Request):
             ORDER BY p.name
             """
         )
-        return await result.data()
+        return _in_scope(request, await result.data(), key=lambda r: r["id"])
 
 
 @router.post("/", response_model=Person, status_code=201, dependencies=[require("CAN_ADD_PEOPLE")])
@@ -1384,22 +1402,25 @@ async def get_photos(person_id: str, request: Request, limit: int = 100, offset:
     # photographs, rather than a hero full of images that would each 403.
     if not can(request, "CAN_VIEW_PHOTOS"):
         return {"total": 0, "paths": []}
+    # Only the photos in the viewer's scope (app.auth.scope).
+    cond, sp = photo_where(request, "photo")
+    where = f"WHERE {cond}" if cond else ""
     async with get_session() as session:
         count_result = await session.run(
-            "MATCH (p:Person {id: $id})-[:APPEARS_IN]->(photo:Media) RETURN count(DISTINCT photo) AS n",
-            id=person_id
+            f"MATCH (p:Person {{id: $id}})-[:APPEARS_IN]->(photo:Media) {where} RETURN count(DISTINCT photo) AS n",
+            id=person_id, **sp
         )
         count_rec = await count_result.single()
         total = count_rec["n"] if count_rec else 0
 
         result = await session.run(
-            """
-            MATCH (p:Person {id: $id})-[:APPEARS_IN]->(photo:Media)
+            f"""
+            MATCH (p:Person {{id: $id}})-[:APPEARS_IN]->(photo:Media) {where}
             RETURN DISTINCT photo.path AS photo_path
             ORDER BY photo.path
             SKIP $skip LIMIT $lim
             """,
-            id=person_id, skip=offset, lim=limit
+            id=person_id, skip=offset, lim=limit, **sp
         )
         records = await result.data()
         return {"total": total, "paths": [r["photo_path"] for r in records]}
@@ -1531,9 +1552,10 @@ async def get_person_travel_points(person_id: str, request: Request):
             """
             MATCH (person:Person {id: $id})-[:APPEARS_IN]->(photo:Media)
             WHERE photo.latitude IS NOT NULL AND photo.longitude IS NOT NULL
+              AND ($scope_ids IS NULL OR EXISTS { MATCH (x:Person)-[:APPEARS_IN]->(photo) WHERE x.id IN $scope_ids })
             RETURN photo.latitude AS lat, photo.longitude AS lng, photo.path AS path
             """,
-            id=person_id,
+            id=person_id, scope_ids=scope_people(request),
         )
         records = await result.data()
     if can(request, "CAN_VIEW_EXACT_LOCATIONS"):

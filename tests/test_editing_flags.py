@@ -20,7 +20,7 @@ def _as(monkeypatch, ents):
         "id": "u1", "email": "x@example.com", "is_owner": False, "person_id": "p1",
         # See photos throughout: the whole gallery router needs it, and these
         # tests are about the edit flags, so a refusal must come from them.
-        "entitlements": {"CAN_VIEW_PHOTOS": "all", **ents}})
+        "grants": {"everything"}, "entitlements": {"CAN_VIEW_PHOTOS": "all", **ents}})
 
 
 async def _call(method, path, body=None):

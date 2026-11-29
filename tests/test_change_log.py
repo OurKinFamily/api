@@ -89,7 +89,7 @@ def _as(monkeypatch, user_id, ents):
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
         "id": user_id, "email": f"{user_id}@example.com", "is_owner": False,
-        "person_id": "p-" + user_id, "entitlements": ents})
+        "person_id": "p-" + user_id, "grants": {"everything"}, "entitlements": ents})
 
 
 async def _post(path):
@@ -255,7 +255,7 @@ async def test_back_to_original_needs_its_flag_and_an_original(monkeypatch, tmp_
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
         "id": "u-owner", "email": "o@example.com", "is_owner": True, "person_id": "p",
-        "entitlements": {"CAN_VIEW_PHOTOS": "all", "CAN_RESTORE_ORIGINAL": None}})
+        "grants": {"everything"}, "entitlements": {"CAN_VIEW_PHOTOS": "all", "CAN_RESTORE_ORIGINAL": None}})
     r = await _post("/gallery/media/original?path=archive/a.jpg")
     assert r.status_code == 404 and "No original" in r.json()["detail"]
 
@@ -276,7 +276,7 @@ async def test_hiding_needs_its_flag(monkeypatch):
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
         "id": "u-bob", "email": "b@example.com", "is_owner": False, "person_id": "p",
-        "entitlements": {"CAN_VIEW_PHOTOS": "all"}})
+        "grants": {"everything"}, "entitlements": {"CAN_VIEW_PHOTOS": "all"}})
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t",
                            cookies={"ourkin_session": "x"}) as c:
         r = await c.patch("/gallery/media/hidden", json={"paths": [PATH], "hidden": True})
@@ -285,5 +285,5 @@ async def test_hiding_needs_its_flag(monkeypatch):
 
 def test_seeing_hidden_photos_needs_its_flag():
     from app.routers.gallery import _may_see_hidden
-    assert not _may_see_hidden(_Req({"email": "b@example.com", "entitlements": {"CAN_VIEW_PHOTOS": "all"}}))
-    assert _may_see_hidden(_Req({"email": "b@example.com", "entitlements": {"CAN_VIEW_HIDDEN_PHOTOS": "all"}}))
+    assert not _may_see_hidden(_Req({"email": "b@example.com", "grants": {"everything"}, "entitlements": {"CAN_VIEW_PHOTOS": "all"}}))
+    assert _may_see_hidden(_Req({"email": "b@example.com", "grants": {"everything"}, "entitlements": {"CAN_VIEW_HIDDEN_PHOTOS": "all"}}))

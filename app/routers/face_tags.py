@@ -67,6 +67,8 @@ def _ctx(request: Request) -> dict:
 
 
 def _forget_caches() -> None:
+    from app.auth import scope
+    scope.forget()           # who's in which photo changed: scopes follow at once
     from app.routers import faces
     faces._neo4j_assigned = None
     faces._neo4j_skipped = None

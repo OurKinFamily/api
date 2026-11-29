@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, Response
 from app.config import settings
 from app.deps import can, require
 from app.services import activity
+from app.auth.scope import can_see
 
 # Trees under photos_root that are NOT the photo archive: scrapbook pages,
 # face crops, person avatars, place images, voice recordings. Each will answer
@@ -22,6 +23,16 @@ def _guard_photo(path: str, request: Request) -> None:
     """403 if PATH is an archive photo and the asker may not see photos."""
     if path.split("/", 1)[0] not in NOT_PHOTOS and not can(request, "CAN_VIEW_PHOTOS"):
         raise HTTPException(status_code=403, detail="Not allowed")
+
+
+async def _guard_scope(path: str, request: Request) -> None:
+    """404 if PATH is an archive photo outside their scope — for them it
+    doesn't exist (app.auth.scope). Scrapbook pages, face crops and the like
+    aren't photos in this sense."""
+    if path.split("/", 1)[0] in NOT_PHOTOS or path.startswith(("__", "trash/")):
+        return
+    if not await can_see(request, path):
+        raise HTTPException(status_code=404, detail="Not found")
 
 
 def _guard_video(path: str, request: Request) -> None:
@@ -149,6 +160,7 @@ def _srt_to_vtt(srt: str) -> str:
 @router.get("/thumb/{path:path}")
 async def serve_thumb(path: str, request: Request):
     _guard_photo(path, request)
+    await _guard_scope(path, request)
     # Photo paths in DB are "archive/YYYY/MM/..." but thumbs omit the "archive/" prefix
     thumb_path = path.removeprefix("archive/")
     thumb = (THUMBS_ROOT / (thumb_path + ".webp")).resolve()
@@ -212,6 +224,7 @@ async def serve_thumb(path: str, request: Request):
 @router.get("/vtt/{path:path}")
 async def serve_vtt(path: str, request: Request):
     _guard_photo(path, request)
+    await _guard_scope(path, request)
     _guard_video(path, request)
     # path is the video path; the .srt sits next to it (video stem + .srt)
     video = (settings.photos_root / path).resolve()
@@ -230,6 +243,7 @@ async def serve_vtt(path: str, request: Request):
 async def serve_medium(path: str, request: Request):
     """Medium-res webp (longest edge MEDIUM_MAX). Generated on first request, cached on disk."""
     _guard_photo(path, request)
+    await _guard_scope(path, request)
     src_rel = path.removeprefix("archive/")
     cached = (MEDIUM_ROOT / (src_rel + ".webp")).resolve()
     try:
@@ -273,9 +287,10 @@ async def serve_medium(path: str, request: Request):
 
 
 
-def _archive_file(path: str, request: Request) -> Path:
+async def _archive_file(path: str, request: Request) -> Path:
     """The file at PATH, after the photo/video guards, never outside the archive."""
     _guard_photo(path, request)
+    await _guard_scope(path, request)
     _guard_video(path, request)
     full_path = settings.photos_root / path
     if not full_path.exists() or not full_path.is_file():
@@ -337,7 +352,7 @@ def _original_response(full_path: Path, rel: str, request: Request, attachment: 
 async def download_original(path: str, request: Request):
     """Download the original file, all its details intact (GPS aside, for
     someone without exact locations — privacy beats "original")."""
-    r = _original_response(_archive_file(path, request), path, request, attachment=True)
+    r = _original_response(await _archive_file(path, request), path, request, attachment=True)
     if r.status_code == 200:
         await activity.record(request, "download_original", [path])
     return r
@@ -346,7 +361,7 @@ async def download_original(path: str, request: Request):
 @router.get("/download/share/{path:path}", dependencies=[require("CAN_DOWNLOAD")])
 async def download_share(path: str, request: Request):
     """Download a copy safe to pass on: upright, every hidden detail removed."""
-    r = await _share_response(_archive_file(path, request), path, request, attachment=True)
+    r = await _share_response(await _archive_file(path, request), path, request, attachment=True)
     if r.status_code == 200:
         await activity.record(request, "download_share", [path])
     return r
@@ -354,7 +369,7 @@ async def download_share(path: str, request: Request):
 
 @router.get("/{path:path}")
 async def serve_media(path: str, request: Request):
-    full_path = _archive_file(path, request)
+    full_path = await _archive_file(path, request)
     # Prefer a browser-playable H.264 proxy if one exists. HEVC/ProRes originals
     # don't play in most browsers. Proxies live in a parallel /photos/__web tree
     # (mirroring the original's path) so archive scanners / extractors never see

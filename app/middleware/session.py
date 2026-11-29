@@ -31,6 +31,10 @@ def _resolve(raw: str):
         user = sessions.lookup(cur, raw)
         if user:
             user["entitlements"] = effective_entitlements(cur, user)
+            # Their scope grants (app.auth.scope), read with the rest.
+            cur.execute("SELECT kind FROM user_filters WHERE user_id = %s AND deleted_at IS NULL"
+                        " AND effect = 'grant'", (user["id"],))
+            user["grants"] = {r["kind"] for r in cur.fetchall()}
         return user
 
 
@@ -43,6 +47,16 @@ class SessionMiddleware(BaseHTTPMiddleware):
                 request.state.user = await run_in_threadpool(_resolve, raw)
             except Exception as e:   # noqa: BLE001 — see module docstring
                 logger.warning("session lookup failed: {}", e)
+        user = request.state.user
+        if user:
+            # Who exists for them (app.auth.scope) — once, for every check in
+            # this request. On a graph blip, just themselves: never more.
+            from app.auth.scope import resolve_people
+            try:
+                user["scope_people"] = await resolve_people(user)
+            except Exception as e:   # noqa: BLE001
+                logger.warning("scope lookup failed: {}", e)
+                user["scope_people"] = [user.get("person_id") or "__nobody__"]
         response = await call_next(request)
         user = request.state.user
         if user and user.get("renewed"):

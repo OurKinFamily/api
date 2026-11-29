@@ -23,7 +23,7 @@ def _as(monkeypatch, ents):
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
         "id": "u1", "email": "x@example.com", "is_owner": False, "person_id": "p1",
-        "entitlements": {"CAN_VIEW_PHOTOS": "all", **ents}})
+        "grants": {"everything"}, "entitlements": {"CAN_VIEW_PHOTOS": "all", **ents}})
 
 
 @pytest.mark.parametrize("method,path,flag", EDITS)

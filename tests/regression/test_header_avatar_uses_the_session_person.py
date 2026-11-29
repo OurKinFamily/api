@@ -18,7 +18,7 @@ async def test_a_signed_in_account_is_matched_by_its_linked_person(monkeypatch):
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
         "id": "u1", "email": "invited@example.com", "is_owner": False,
-        "person_id": "p-linked", "entitlements": {}})
+        "person_id": "p-linked", "grants": {"everything"}, "entitlements": {}})
     asked = {}
 
     class Result:

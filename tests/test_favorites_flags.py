@@ -21,7 +21,7 @@ def _as(monkeypatch, entitlements):
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
         "id": "u1", "email": "someone@example.com", "is_owner": False,
-        "person_id": "p-me", "entitlements": entitlements})
+        "person_id": "p-me", "grants": {"everything"}, "entitlements": entitlements})
 
 
 @pytest.fixture
@@ -96,7 +96,7 @@ class _Req:
 
 def _user(ents):
     return {"id": "u1", "email": "x@example.com", "is_owner": False, "person_id": "p-me",
-            "entitlements": ents}
+            "grants": {"everything"}, "entitlements": ents}
 
 
 async def test_your_own_favorites_tab_needs_no_flag():

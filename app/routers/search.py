@@ -15,6 +15,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from app.deps import require
+from app.auth.scope import NOBODY, scope_people, visible_paths
 from app.db.neo4j import get_session
 from app.log import logger as log
 from app.services import search as svc
@@ -83,6 +84,17 @@ async def search(body: SearchBody, request: Request):
             log.warning(f"search dispatch failed: {e}")
             cypher = f"-- ERROR: {e}"
         t_exec_ms = int((time.time() - t_exec_start) * 1000)
+
+    # Only results in their scope (app.auth.scope). Search writes its own
+    # query from a plan, so the results are filtered here rather than inside
+    # it — and a count can't be told apart from the photos it covers, so a
+    # scoped viewer gets the count of what they can actually see.
+    ids = scope_people(request)
+    if ids is not None:
+        visible = await visible_paths(ids) if ids != [NOBODY] else set()
+        media = [m for m in (media or []) if m.get("path") in visible]
+        if total_count is not None:
+            total_count = len(media)
 
     total_ms = int((time.time() - t0) * 1000)
 

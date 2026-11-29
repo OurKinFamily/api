@@ -16,7 +16,7 @@ class _Req:
 
 
 def _user(ents, owner=False):
-    return {"id": "u1", "email": "x@example.com", "is_owner": owner, "person_id": "p-me", "entitlements": ents}
+    return {"id": "u1", "email": "x@example.com", "is_owner": owner, "person_id": "p-me", "grants": {"everything"}, "entitlements": ents}
 
 
 STARTED_BY_ME = {"started_by": "p-me", "in_it": False, "name": "Mine"}

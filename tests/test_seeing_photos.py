@@ -22,7 +22,7 @@ def _as(monkeypatch, entitlements):
     """Every request carries a session for a user holding exactly ENTITLEMENTS."""
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     user = {"id": "u1", "email": "someone@example.com", "is_owner": False,
-            "person_id": "p1", "entitlements": entitlements}
+            "person_id": "p1", "grants": {"everything"}, "entitlements": entitlements}
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: dict(user))
 
 
@@ -50,8 +50,8 @@ class _Req:
 
 
 def test_can_is_default_deny_for_a_session_and_open_without_one():
-    assert can(_Req({"entitlements": {"CAN_VIEW_PHOTOS": "all"}}), "CAN_VIEW_PHOTOS")
-    assert not can(_Req({"entitlements": {}}), "CAN_VIEW_PHOTOS")
+    assert can(_Req({"grants": {"everything"}, "entitlements": {"CAN_VIEW_PHOTOS": "all"}}), "CAN_VIEW_PHOTOS")
+    assert not can(_Req({"grants": {"everything"}, "entitlements": {}}), "CAN_VIEW_PHOTOS")
     assert not can(_Req({}), "CAN_VIEW_PHOTOS")          # never worked out = nothing
     assert can(_Req(None), "CAN_VIEW_PHOTOS")            # the old, pre-release world
 

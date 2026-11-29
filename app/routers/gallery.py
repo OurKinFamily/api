@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from pydantic import BaseModel, field_validator
 from app.config import settings, with_v
 from app.deps import can, require
+from app.auth.scope import can_see, photo_where
 from app.services import changes as history
 from app.db.neo4j import get_session
 from app.log import logger
@@ -65,7 +66,7 @@ def build_media_filters(
     *, min_confidence="all", confidence=None, include_hidden=False, only_hidden=False,
     year_from=None, year_to=None, ts_from=None, ts_to=None,
     media_type="all", person_ids=None, undated=False, gps="both",
-    camera_model=None, unassigned_faces=False, favorited_by=None,
+    camera_model=None, unassigned_faces=False, favorited_by=None, scope=("", {}),
 ):
     """The gallery's WHERE clause, shared by every endpoint that lists media.
 
@@ -159,6 +160,10 @@ def build_media_filters(
     else:
         match = "MATCH (p:Media)"
 
+    # Their scope — which photos exist for them at all (app.auth.scope).
+    if scope[0]:
+        conditions.append(scope[0])
+        params.update(scope[1])
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     return "MATCH (p:Media)", where, params
 
@@ -229,6 +234,7 @@ async def list_media(
         ts_from=ts_from, ts_to=ts_to, media_type=media_type,
         person_ids=person_ids, undated=undated, gps=gps,
         camera_model=camera_model, unassigned_faces=unassigned_faces,
+        scope=photo_where(request, "p"),
     )
     params: dict = {"offset": offset, "limit": limit, **filter_params}
 
@@ -343,6 +349,7 @@ async def media_counts(
         min_confidence=min_confidence, confidence=confidence,
         include_hidden=include_hidden, only_hidden=only_hidden, media_type=media_type,
         person_ids=person_ids, gps=gps, camera_model=camera_model,
+        scope=photo_where(request, "p"),
     )
     # Undated media has no bucket to live in; the grid shows it in its own
     # section, so exclude it here rather than inventing a date.
@@ -1565,13 +1572,17 @@ async def restore_from_trash(request: Request, path: str = Query(...)):
 
 
 @router.get("/years")
-async def list_years(min_confidence: str = Query(default="all"),
+async def list_years(request: Request, min_confidence: str = Query(default="all"),
                      confidence: Optional[str] = Query(default=None)):
     """Distinct years that have media, with counts. Used by the date scrubber."""
     # min_confidence not in the set (e.g. "all") = no confidence filter, so
     # undated / NULL-confidence media (scanned albums etc.) become visible too.
     where = "p.timestamp IS NOT NULL"
     qparams: dict = {}
+    scope_cond, scope_params = photo_where(request, "p")
+    if scope_cond:
+        where = scope_cond + " AND " + where
+        qparams.update(scope_params)
     if confidence in CONFIDENCE_ORDER:
         where = "p.timestamp_confidence = $conf_exact AND " + where
         qparams["conf_exact"] = confidence
@@ -1660,6 +1671,9 @@ def _without_photo_info(out: dict) -> dict:
 
 @router.get("/detail")
 async def media_detail(request: Request, path: str = Query(...)):
+    # Outside their scope, the photo doesn't exist for them.
+    if not await can_see(request, path):
+        raise HTTPException(404, "Media not found")
     out = await _media_detail(path)
     # The raw sidecar used to ride along whole — GPS, camera, everything —
     # and nothing in the app reads it. Gone for everyone.

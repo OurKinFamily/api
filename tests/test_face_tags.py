@@ -59,7 +59,7 @@ def _as(monkeypatch, ents, uid="u-helper"):
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
         "id": uid, "email": f"{uid}@example.com", "is_owner": False, "person_id": "p",
-        "entitlements": ents})
+        "grants": {"everything"}, "entitlements": ents})
 
 
 async def _post(path, body):

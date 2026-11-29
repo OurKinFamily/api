@@ -25,6 +25,7 @@ from app.db.neo4j import get_session
 from app.log import logger
 from app.deps import can, current_email, current_user, is_admin_request, is_owner_request, require
 from app.services import person_history
+from app.auth.scope import photo_where
 
 
 # ── who may do what (decided with Stephen 2026-11-29) ─────────────────────────
@@ -301,15 +302,19 @@ async def get_album(album_id: str, request: Request, limit: int = 500, offset: i
         else:
             a["cover_is_explicit"] = a.get("cover_path") is not None
 
+        # Only the album's photos in the viewer's scope (app.auth.scope); an
+        # album they can see may hold photos they can't.
+        sc, sp = photo_where(request, "m")
+        sw = f"WHERE {sc}" if sc else ""
         tot = await session.run(
-            "MATCH (:Album {id: $aid})-[:CONTAINS]->(m:Media) RETURN count(m) AS n",
-            aid=album_id,
+            f"MATCH (:Album {{id: $aid}})-[:CONTAINS]->(m:Media) {sw} RETURN count(m) AS n",
+            aid=album_id, **sp,
         )
         total = (await tot.single())["n"]
 
         items_res = await session.run(
-            """
-            MATCH (:Album {id: $aid})-[c:CONTAINS]->(m:Media)
+            f"""
+            MATCH (:Album {{id: $aid}})-[c:CONTAINS]->(m:Media) {sw}
             RETURN m.path AS path, m.timestamp AS timestamp,
                    m.width AS width, m.height AS height,
                    m.dominant_color AS dominant_color,
@@ -327,7 +332,7 @@ async def get_album(album_id: str, request: Request, limit: int = 500, offset: i
             ORDER BY c.added_at DESC
             SKIP $offset LIMIT $limit
             """,
-            aid=album_id, offset=offset, limit=limit,
+            aid=album_id, offset=offset, limit=limit, **sp,
         )
         rows = await items_res.data()
 
@@ -335,8 +340,8 @@ async def get_album(album_id: str, request: Request, limit: int = 500, offset: i
         # page being shown. An album of a holiday is largely a question of who
         # was there, and the answer should not change as you scroll.
         people_res = await session.run(
-            """
-            MATCH (:Album {id: $aid})-[:CONTAINS]->(m:Media)<-[:APPEARS_IN]-(p:Person)
+            f"""
+            MATCH (:Album {{id: $aid}})-[:CONTAINS]->(m:Media)<-[:APPEARS_IN]-(p:Person) {sw}
             WITH p, count(DISTINCT m) AS appearances
             RETURN p.id AS id,
                    coalesce(p.known_as, p.name) AS name,
@@ -345,7 +350,7 @@ async def get_album(album_id: str, request: Request, limit: int = 500, offset: i
                    appearances
             ORDER BY appearances DESC, name
             """,
-            aid=album_id,
+            aid=album_id, **sp,
         )
         people = await people_res.data()
 

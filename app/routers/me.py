@@ -9,6 +9,7 @@ from app.config import with_v
 from app.db.neo4j import get_session
 from app.log import logger
 from app.deps import can, current_email, current_user, is_admin_request, require
+from app.auth.scope import photo_where
 
 router = APIRouter(prefix="/me", tags=["me"])
 
@@ -72,15 +73,18 @@ async def favorites(request: Request, limit: int = 100, offset: int = 0, viewer_
     else:
         user_id = await _require_user_id(request)
     async with get_session() as session:
+        # Only favorites still in their scope (app.auth.scope).
+        sc, sp = photo_where(request, "m")
+        sw = f"WHERE {sc}" if sc else ""
         tot_res = await session.run(
-            "MATCH (p:Person {id: $uid})-[:FAVORITED]->(:Media) RETURN count(*) AS n",
-            uid=user_id,
+            f"MATCH (p:Person {{id: $uid}})-[:FAVORITED]->(m:Media) {sw} RETURN count(*) AS n",
+            uid=user_id, **sp,
         )
         total = (await tot_res.single())["n"]
 
         res = await session.run(
-            """
-            MATCH (p:Person {id: $uid})-[r:FAVORITED]->(m:Media)
+            f"""
+            MATCH (p:Person {{id: $uid}})-[r:FAVORITED]->(m:Media) {sw}
             RETURN m.path AS path, m.timestamp AS timestamp,
                    m.width AS width, m.height AS height,
                    m.dominant_color AS dominant_color,
@@ -98,7 +102,7 @@ async def favorites(request: Request, limit: int = 100, offset: int = 0, viewer_
             ORDER BY r.at DESC
             SKIP $offset LIMIT $limit
             """,
-            uid=user_id, offset=offset, limit=limit,
+            uid=user_id, offset=offset, limit=limit, **sp,
         )
         rows = await res.data()
     items = [

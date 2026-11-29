@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Request
 
 from app.deps import can, coarse, require
+from app.auth.scope import scope_people
 from app.db.neo4j import get_session
 
 router = APIRouter(prefix="/places", tags=["places"])
@@ -14,8 +15,9 @@ async def get_points(request: Request):
             """
             MATCH (p:Media)
             WHERE p.latitude IS NOT NULL AND p.longitude IS NOT NULL
+              AND ($scope_ids IS NULL OR EXISTS { MATCH (x:Person)-[:APPEARS_IN]->(p) WHERE x.id IN $scope_ids })
             RETURN p.latitude AS lat, p.longitude AS lng, p.path AS path
-            """
+            """, scope_ids=scope_people(request)
         )
         records = await result.data()
 
