@@ -66,7 +66,7 @@ async def test_without_it_the_endpoint_refuses(monkeypatch, graph, method):
 
 async def test_unlisted_changes_are_still_refused_by_the_gate(monkeypatch):
     _as(monkeypatch, {"CAN_FAVORITE": None, "CAN_EDIT_DATES": "all"})
-    r = await _call("PATCH", "/gallery/media/location")
+    r = await _call("PATCH", "/gallery/media/hidden")   # not wired yet
     assert r.status_code == 403 and "read-only" in r.json()["detail"]
 
 

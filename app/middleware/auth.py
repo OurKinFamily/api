@@ -44,6 +44,11 @@ def _public_write(path: str) -> bool:
 # adding an entry is a promise that the endpoint guards itself. Method + path.
 ENTITLED_WRITES = {
     ("PUT", "/me/favorites"), ("DELETE", "/me/favorites"),        # CAN_FAVORITE
+    ("PATCH", "/gallery/media"),                                  # CAN_EDIT_DATES
+    ("PATCH", "/gallery/media/location"),                         # CAN_EDIT_LOCATIONS
+    ("PATCH", "/gallery/media/description"),                      # CAN_EDIT_DESCRIPTIONS
+    ("PATCH", "/gallery/media/bulk"),                             # + CAN_EDIT_IN_BULK
+    ("PATCH", "/gallery/media/location/bulk"),                    # + CAN_EDIT_IN_BULK
 }
 # Same promise, for paths that carry an id: POST /changes/<id>/undo and
 # /changes/batch/<id>/undo check CAN_UNDO_OWN_CHANGES / CAN_UNDO_ANY_CHANGE.

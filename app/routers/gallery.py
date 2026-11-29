@@ -16,7 +16,7 @@ from typing import Literal, Optional
 import asyncio
 
 from starlette.background import BackgroundTask
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, field_validator
 from app.config import settings, with_v
 from app.deps import can, require
@@ -411,7 +411,7 @@ class RedateBody(BaseModel):
         return v
 
 
-@router.patch("/media")
+@router.patch("/media", dependencies=[require("CAN_EDIT_DATES")])
 async def redate_media(request: Request, path: str = Query(...), body: RedateBody = ...):
     """Soft redate: overwrite Media.timestamp with a human-curated value,
     capturing the original on first edit. EXIF + sidecar untouched.
@@ -567,7 +567,7 @@ async def _apply_location(session, path: str, lat: float, lon: float, place_name
     return {"path": path, "ok": True, "sidecar_written": sidecar_ok, "exif_written": exif_ok}
 
 
-@router.patch("/media/location")
+@router.patch("/media/location", dependencies=[require("CAN_EDIT_LOCATIONS")])
 async def set_media_location(request: Request, path: str = Query(...), body: LocationBody = ...):
     """Manually set a media file's GPS. Writes graph + sidecar + EXIF."""
     full_path = settings.photos_root / path
@@ -656,7 +656,7 @@ async def set_media_hidden(request: Request, body: HideBody):
     return {"updated": updated, "requested": len(body.paths), "hidden": body.hidden}
 
 
-@router.patch("/media/location/bulk")
+@router.patch("/media/location/bulk", dependencies=[require("CAN_EDIT_LOCATIONS"), require("CAN_EDIT_IN_BULK")])
 async def bulk_set_location(request: Request, body: BulkLocationBody):
     """Set the same GPS on many files at once — graph + sidecar + EXIF each,
     exactly like the single endpoint. Returns per-item ok/failed."""
@@ -703,7 +703,7 @@ async def _apply_redate(session, path: str, timestamp: str, precision: str) -> b
     return bool(await result.single())
 
 
-@router.patch("/media/bulk")
+@router.patch("/media/bulk", dependencies=[require("CAN_EDIT_DATES"), require("CAN_EDIT_IN_BULK")])
 async def bulk_redate(request: Request, body: BulkRedateBody):
     """Set the same capture date on many files at once (graph-only, like the
     single redate). Returns per-item ok/failed."""
@@ -731,9 +731,14 @@ async def bulk_redate(request: Request, body: BulkRedateBody):
     return {"updated": len(ok), "requested": len(body.paths), "results": results, "batch_id": bulk_id}
 
 
-# The family's named places (homes among them), with exact coordinates — for
-# the location editor. Will move to CAN_EDIT_LOCATIONS with the editing group.
-@router.get("/place-shortcuts", dependencies=[require("CAN_VIEW_EXACT_LOCATIONS")])
+def _may_pick_places(request: Request) -> None:
+    """The family's named places (homes among them), with exact coordinates,
+    are for the location editor — or for anyone who may see exact spots."""
+    if not (can(request, "CAN_EDIT_LOCATIONS") or can(request, "CAN_VIEW_EXACT_LOCATIONS")):
+        raise HTTPException(403, "Not allowed")
+
+
+@router.get("/place-shortcuts", dependencies=[Depends(_may_pick_places)])
 async def place_shortcuts():
     """Known place → coords from the mmp config (Stephen's quick-picks). Empty
     when the config isn't present (e.g. deployed container)."""
@@ -786,7 +791,8 @@ def _place_rank(display_name: str) -> int:
     return 3
 
 
-@router.get("/geocode")
+# The location editor's town search; it calls OpenStreetMap on our behalf.
+@router.get("/geocode", dependencies=[require("CAN_EDIT_LOCATIONS")])
 async def geocode(
     q: str = Query(..., min_length=2),
     anywhere: bool = Query(default=False, description="Drop the US/New England bias"),
@@ -903,7 +909,7 @@ class DescriptionBody(BaseModel):
     description: str | None = None
 
 
-@router.patch("/media/description", status_code=200)
+@router.patch("/media/description", status_code=200, dependencies=[require("CAN_EDIT_DESCRIPTIONS")])
 async def set_media_description(
     request: Request,
     path: str = Query(...),
