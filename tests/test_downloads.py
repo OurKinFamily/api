@@ -12,6 +12,13 @@ from app.config import settings
 from app.main import app
 
 
+@pytest.fixture(autouse=True)
+def _no_activity_db(monkeypatch):
+    """Downloads note themselves in the users DB; there is none here."""
+    from app.services import activity
+    monkeypatch.setattr(activity, "_insert", lambda *a: None)
+
+
 def _as(monkeypatch, ents):
     monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: {
@@ -136,3 +143,28 @@ def test_the_share_copy_keeps_the_archives_date_and_nothing_else(tmp_path, monke
     # A corrected date makes a fresh copy rather than serving the old one.
     again = share.share_copy(src, "archive/a.jpg", "2001-01-01T00:00:00")
     assert again != out and Image.open(again).getexif().get_ifd(0x8769)[0x9003] == "2001:01:01 00:00:00"
+
+
+async def test_downloads_are_noted_in_activity(photo, monkeypatch):
+    from app.services import activity
+    noted = []
+    monkeypatch.setattr(activity, "_insert", lambda *a: noted.append(a))
+    _as(monkeypatch, {"CAN_DOWNLOAD": None, "CAN_DOWNLOAD_ORIGINALS": None})
+    await _get("/media/download/share/archive/a.jpg")
+    await _get("/media/download/original/archive/a.jpg")
+    await _zip("share")
+    assert [(n[0], n[2], n[3], n[4]) for n in noted] == [
+        ("u1", "download_share", ["archive/a.jpg"], None),
+        ("u1", "download_original", ["archive/a.jpg"], None),
+        ("u1", "download_share", ["archive/a.jpg"], {"zip": True}),
+    ]
+
+
+async def test_a_download_still_works_if_the_note_fails(photo, monkeypatch):
+    from app.services import activity
+
+    def boom(*a):
+        raise RuntimeError("users db down")
+    monkeypatch.setattr(activity, "_insert", boom)
+    _as(monkeypatch, {"CAN_DOWNLOAD": None})
+    assert (await _get("/media/download/share/archive/a.jpg")).status_code == 200

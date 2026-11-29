@@ -1053,6 +1053,8 @@ async def download_selection(request: Request, body: DownloadBody):
             else:
                 zf.write(src, arcname=name)
 
+    from app.services import activity
+    await activity.record(request, f"download_{body.kind}", [rel for _, rel in files], {"zip": True})
     logger.bind(
         event="media.downloaded",
         count=len(files), bytes=total,

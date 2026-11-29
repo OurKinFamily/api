@@ -57,6 +57,7 @@ Good:
 - `album.media.added`, `album.media.removed`
 - `favorite.added`, `favorite.removed`
 - `change.undone` (one change put back; carries change_id + undo_id), `change.not_recorded` (ERROR: history row failed, edit put back)
+- `activity.not_recorded` (ERROR: a download happened but its note in the activity table failed)
 - `cluster.assigned`, `cluster.skipped`
 - `suggestion.accepted`, `suggestion.rejected`
 - `job.started`, `job.completed`, `job.failed`

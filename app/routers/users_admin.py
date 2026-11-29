@@ -129,6 +129,8 @@ def _load_one(user_id: str):
              WHERE a.target_user_id = %s OR (a.action = 'invite' AND JSON_VALUE(a.after_value, '$.email') = %s)
              ORDER BY a.id DESC LIMIT 50""", (user_id, u["email"]))
         u["audit"] = cur.fetchall()
+        from app.services.activity import for_user
+        u["activity"] = for_user(cur, user_id)
         return u
 
 
@@ -167,6 +169,8 @@ async def get_user(user_id: str, request: Request):
             "what": AUDIT_WORDS.get(a["action"], a["action"].replace("_", " ")),
             "when": _iso(a["created_at"]),
         } for a in u["audit"]],
+        "activity": [{"action": a["action"], "things": a["things"], "detail": a["detail"],
+                      "when": _iso(a["created_at"])} for a in u["activity"]],
     }
 
 

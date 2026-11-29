@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse, Response
 
 from app.config import settings
 from app.deps import can, require
+from app.services import activity
 
 # Trees under photos_root that are NOT the photo archive: scrapbook pages,
 # face crops, person avatars, place images, voice recordings. Each will answer
@@ -336,13 +337,19 @@ def _original_response(full_path: Path, rel: str, request: Request, attachment: 
 async def download_original(path: str, request: Request):
     """Download the original file, all its details intact (GPS aside, for
     someone without exact locations — privacy beats "original")."""
-    return _original_response(_archive_file(path, request), path, request, attachment=True)
+    r = _original_response(_archive_file(path, request), path, request, attachment=True)
+    if r.status_code == 200:
+        await activity.record(request, "download_original", [path])
+    return r
 
 
 @router.get("/download/share/{path:path}", dependencies=[require("CAN_DOWNLOAD")])
 async def download_share(path: str, request: Request):
     """Download a copy safe to pass on: upright, every hidden detail removed."""
-    return await _share_response(_archive_file(path, request), path, request, attachment=True)
+    r = await _share_response(_archive_file(path, request), path, request, attachment=True)
+    if r.status_code == 200:
+        await activity.record(request, "download_share", [path])
+    return r
 
 
 @router.get("/{path:path}")
