@@ -66,7 +66,7 @@ async def test_without_it_the_endpoint_refuses(monkeypatch, graph, method):
 
 async def test_unlisted_changes_are_still_refused_by_the_gate(monkeypatch):
     _as(monkeypatch, {"CAN_FAVORITE": None, "CAN_EDIT_DATES": "all"})
-    r = await _call("POST", "/albums/")   # not wired yet
+    r = await _call("POST", "/groups/")   # not wired yet (Circles)
     assert r.status_code == 403 and "read-only" in r.json()["detail"]
 
 

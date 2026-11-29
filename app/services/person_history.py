@@ -5,6 +5,9 @@ is recorded as a snapshot of that scope before and after:
 
   {"kind": "props", "person": id, "keys": [...]}
       fields on the person: facts, biography, portrait, cover
+      (with "label": "Album", "node": id — an album's name, description…)
+  {"kind": "album_media", "album": id, "paths": [...]}
+      whether those photos are in that album, and when they were added
   {"kind": "edges", "ids": [person ids], "types": [...], "media": path?}
       the links of those types among those people (and that photo): parents,
       spouses, siblings (which are links to each parent), connections, and
@@ -23,12 +26,44 @@ from app.services import changes as history
 CHANGED_SINCE = "This was changed again since, so undoing would overwrite that."
 
 
+LABELS = ("Person", "Album")      # nodes whose fields can be snapshotted
+
+
+def _plain(v):
+    """A value as it will read back from the change log (JSON): graph dates
+    and times become their ISO text, so "before" and "now" compare equal."""
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    if isinstance(v, (list, tuple)):
+        return [_plain(x) for x in v]
+    return v.iso_format() if hasattr(v, "iso_format") else str(v)
+
+
+def _plain_props(d: dict) -> dict:
+    return {k: _plain(v) for k, v in d.items()}
+
+
+def _node(scope: dict) -> tuple[str, str]:
+    label = scope.get("label", "Person")
+    assert label in LABELS            # interpolated into Cypher; never from input
+    return label, scope.get("node") or scope["person"]
+
+
 async def snapshot(session, scope: dict) -> dict:
     if scope["kind"] == "props":
+        label, node = _node(scope)
         rec = await (await session.run(
-            "MATCH (p:Person {id: $id}) RETURN properties(p) AS p", id=scope["person"])).single()
-        props = dict(rec["p"]) if rec else {}
+            f"MATCH (n:{label} {{id: $id}}) RETURN properties(n) AS p", id=node)).single()
+        props = _plain_props(dict(rec["p"])) if rec else {}
         return {"props": {k: props.get(k) for k in scope["keys"]}}
+    if scope["kind"] == "album_media":
+        rows = await (await session.run(
+            """
+            MATCH (a:Album {id: $aid})-[r:CONTAINS]->(m:Media) WHERE m.path IN $paths
+            RETURN $aid AS a, m.path AS b, 'CONTAINS' AS t, properties(r) AS props
+            """, aid=scope["album"], paths=scope["paths"])).data()
+        return {"edges": sorted(({"a": r["a"], "b": r["b"], "t": r["t"], "props": _plain_props(dict(r["props"]))}
+                                 for r in rows), key=lambda e: e["b"])}
     if scope.get("media"):
         rows = await (await session.run(
             """
@@ -43,15 +78,31 @@ async def snapshot(session, scope: dict) -> dict:
             WHERE x.id IN $ids AND y.id IN $ids AND type(r) IN $types
             RETURN x.id AS a, y.id AS b, type(r) AS t, properties(r) AS props
             """, ids=scope["ids"], types=scope["types"])).data()
-    edges = sorted(({"a": r["a"], "b": r["b"], "t": r["t"], "props": dict(r["props"])} for r in rows),
+    edges = sorted(({"a": r["a"], "b": r["b"], "t": r["t"], "props": _plain_props(dict(r["props"]))} for r in rows),
                    key=lambda e: (e["a"], e["b"], e["t"]))
     return {"edges": edges}
 
 
 async def restore(session, scope: dict, state: dict) -> None:
     if scope["kind"] == "props":
-        await session.run("MATCH (p:Person {id: $id}) SET p += $props",
-                          id=scope["person"], props=state["props"])
+        label, node = _node(scope)
+        await session.run(f"MATCH (n:{label} {{id: $id}}) SET n += $props", id=node, props=state["props"])
+        return
+    if scope["kind"] == "album_media":
+        keep = {e["b"]: e["props"] for e in state["edges"]}
+        await session.run(
+            """
+            MATCH (a:Album {id: $aid})-[r:CONTAINS]->(m:Media)
+            WHERE m.path IN $paths AND NOT m.path IN $keep DELETE r
+            """, aid=scope["album"], paths=scope["paths"], keep=list(keep))
+        for path, props in keep.items():
+            # added_at goes back as a real date, so albums keep sorting by it.
+            await session.run(
+                """
+                MATCH (a:Album {id: $aid}), (m:Media {path: $p}) MERGE (a)-[r:CONTAINS]->(m)
+                SET r = $props,
+                    r.added_at = CASE WHEN $props.added_at IS NULL THEN null ELSE datetime($props.added_at) END
+                """, aid=scope["album"], p=path, props=props)
         return
     now = (await snapshot(session, scope))["edges"]
     want = {(e["a"], e["b"], e["t"]): e for e in state["edges"]}
@@ -71,14 +122,15 @@ async def restore(session, scope: dict, state: dict) -> None:
 
 
 async def record(request: Request, person_id: str, action: str, scope: dict,
-                 before: dict, after: dict, **words) -> None:
+                 before: dict, after: dict, thing_type: str = "person", **words) -> None:
     """Note a change, unless it changed nothing. WORDS (names and the like)
-    are for the Edits tab to say it in a sentence."""
+    are for the Edits tab to say it in a sentence. For an album, thing_type
+    'album' and the album's id (the change log's field is then 'album')."""
     if before == after:
         return
-    await history.record(request, "person", person_id, before,
+    await history.record(request, thing_type, person_id, before,
                          {**after, "action": action, "scope": scope, **words},
-                         thing_type="person")
+                         thing_type=thing_type)
 
 
 async def undo(ch: dict, request: Request, batch_id: str | None = None) -> dict:
@@ -91,9 +143,10 @@ async def undo(ch: dict, request: Request, batch_id: str | None = None) -> dict:
         if await snapshot(session, scope) != after_state:
             raise HTTPException(409, CHANGED_SINCE)
         await restore(session, scope, ch["before"])
+    kind = ch.get("thing_type") or "person"
     new_id = await history.record(
-        request, "person", ch["thing_id"], after_state,
+        request, kind, ch["thing_id"], after_state,
         {**ch["before"], "action": "undo", "scope": scope, "undid": a.get("action"),
          **{k: a[k] for k in ("name", "target_name", "rel_type") if k in a}},
-        batch_id=batch_id, undoes=ch["id"], thing_type="person")
+        batch_id=batch_id, undoes=ch["id"], thing_type=kind)
     return {"undone": ch["id"], "change": new_id}

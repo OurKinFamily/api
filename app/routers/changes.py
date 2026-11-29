@@ -62,7 +62,7 @@ async def list_changes(request: Request, photo: str | None = None, by_user: str 
     for r in rows:
         r["can_undo"] = (not r["undone_by"]
                          and (r["field"] in log_.FIELDS or r["field"] == "face"
-                              or (r["field"] == "person" and (r["after"] or {}).get("scope")))
+                              or (r["field"] in ("person", "album") and (r["after"] or {}).get("scope")))
                          and _may_undo(request, r))
     return {"changes": rows}
 
@@ -71,7 +71,7 @@ async def _undo(request: Request, ch: dict, batch_id: str | None = None) -> dict
     """Put CH back. Raises 409 if already undone or changed since."""
     if ch["undone_by"]:
         raise HTTPException(409, "That change has already been undone.")
-    if ch["field"] in ("face", "person"):
+    if ch["field"] in ("face", "person", "album"):
         if not _may_undo(request, ch):
             raise HTTPException(403, "Not allowed")
         if ch["field"] == "face":

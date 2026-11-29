@@ -142,6 +142,7 @@ AUDIT_WORDS = {
     "add_role": "added a role", "remove_role": "removed a role",
     "override": "changed a permission", "override_cleared": "put a permission back to the role's",
     "add_filter": "added a visibility rule", "remove_filter": "removed a visibility rule",
+    "relink_person": "linked the account to a different person",
 }
 
 

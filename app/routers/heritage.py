@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from app.db.neo4j import get_session
 from app.config import settings, with_v
 from app.log import logger
-from app.deps import is_admin_request
+from app.deps import is_admin_request, require
 
 
 def _ctx(request: Request) -> dict:
@@ -141,7 +141,7 @@ _VISIBLE = (
 
 # ── Person collections ─────────────────────────────────────────────────────────
 
-@router.get("/people/{person_id}/collections")
+@router.get("/people/{person_id}/collections", dependencies=[require("CAN_VIEW_COLLECTIONS")])
 async def get_collections(person_id: str, request: Request):
     # Family viewers don't see collections the owner marked private, nor any
     # collection nested under a private one.
@@ -178,7 +178,7 @@ async def get_collections(person_id: str, request: Request):
         return [_collection_record(r) for r in records]
 
 
-@router.get("/people/{person_id}/items")
+@router.get("/people/{person_id}/items", dependencies=[require("CAN_VIEW_COLLECTIONS")])
 async def get_person_items(person_id: str):
     """Individual heritage items a person appears in, from collections they do
     NOT own (those are shown grouped). Each is its own scrapbook entry."""
@@ -201,7 +201,7 @@ async def get_person_items(person_id: str):
     return {"items": items, "total": len(items)}
 
 
-@router.post("/people/{person_id}/collections", status_code=201)
+@router.post("/people/{person_id}/collections", status_code=201, dependencies=[require("CAN_CREATE_COLLECTIONS")])
 async def create_collection(person_id: str, body: CollectionCreate, request: Request):
     cid = str(uuid.uuid4())
     async with get_session() as session:
@@ -245,7 +245,7 @@ async def create_collection(person_id: str, body: CollectionCreate, request: Req
 
 # ── Single collection ──────────────────────────────────────────────────────────
 
-@router.get("/collections/{collection_id}")
+@router.get("/collections/{collection_id}", dependencies=[require("CAN_VIEW_COLLECTIONS")])
 async def get_collection(collection_id: str, request: Request):
     async with get_session() as session:
         result = await session.run(
@@ -312,7 +312,7 @@ async def get_collection(collection_id: str, request: Request):
         return data
 
 
-@router.patch("/collections/{collection_id}")
+@router.patch("/collections/{collection_id}", dependencies=[require("CAN_EDIT_COLLECTIONS")])
 async def update_collection(collection_id: str, body: CollectionUpdate, request: Request):
     async with get_session() as session:
         result = await session.run(
@@ -383,7 +383,7 @@ async def update_collection(collection_id: str, body: CollectionUpdate, request:
     return {"ok": True}
 
 
-@router.get("/collections/{collection_id}/items")
+@router.get("/collections/{collection_id}/items", dependencies=[require("CAN_VIEW_COLLECTIONS")])
 async def get_collection_items(collection_id: str, request: Request):
     async with get_session() as session:
         result = await session.run(
