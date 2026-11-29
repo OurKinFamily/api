@@ -58,6 +58,7 @@ ENTITLED_WRITES = {
     ("POST", "/gallery/media/restore/apply"),                     # CAN_REPAIR_PHOTOS
     ("POST", "/gallery/media/original"),                          # CAN_RESTORE_ORIGINAL
     ("POST", "/gallery/upload"),                                  # CAN_UPLOAD
+    ("POST", "/gallery/download"),        # a read: CAN_DOWNLOAD / CAN_DOWNLOAD_ORIGINALS
 }
 # Same promise, for paths that carry an id: POST /changes/<id>/undo and
 # /changes/batch/<id>/undo check CAN_UNDO_OWN_CHANGES / CAN_UNDO_ANY_CHANGE.

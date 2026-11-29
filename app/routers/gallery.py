@@ -971,6 +971,10 @@ async def set_media_description(
 
 class DownloadBody(BaseModel):
     paths: list[str]
+    # "share": copies with every hidden detail removed (CAN_DOWNLOAD).
+    # "original": the real files (CAN_DOWNLOAD_ORIGINALS), GPS removed for
+    # someone without exact locations.
+    kind: Literal["share", "original"] = "share"
 
 
 # A selection is a handful to a few hundred. Past that it is a job for the
@@ -996,6 +1000,9 @@ async def download_selection(request: Request, body: DownloadBody):
 
     from fastapi.responses import FileResponse
 
+    flag = "CAN_DOWNLOAD_ORIGINALS" if body.kind == "original" else "CAN_DOWNLOAD"
+    if not can(request, flag):
+        raise HTTPException(403, "Not allowed")
     paths = [p for p in dict.fromkeys(body.paths) if p]
     if not paths:
         raise HTTPException(400, "nothing selected")
@@ -1022,8 +1029,29 @@ async def download_selection(request: Request, body: DownloadBody):
     with zipfile.ZipFile(tmp.name, "w", zipfile.ZIP_STORED) as zf:
         # ZIP_STORED, not DEFLATE: JPEGs and MP4s are already compressed, so
         # deflating them spends minutes to save nothing.
+        # Each file is what that person may have: a share copy, or the
+        # original (minus GPS without exact locations — it used to zip raw
+        # originals for everyone, GPS and all).
+        from app.services.share_copy import share_copy
+        from app.services.strip_gps import strip_jpeg_gps
+        exact = can(request, "CAN_VIEW_EXACT_LOCATIONS")
+        taken = {}
+        if body.kind == "share":
+            try:
+                async with get_session() as session:
+                    taken = {r["p"]: r["t"] for r in await (await session.run(
+                        "MATCH (m:Media) WHERE m.path IN $paths RETURN m.path AS p, m.timestamp AS t",
+                        paths=[rel for _, rel in files])).data()}
+            except Exception:   # noqa: BLE001 — no graph, no dates: the copies still work
+                taken = {}
         for src, rel in files:
-            zf.write(src, arcname=Path(rel).name)
+            name = Path(rel).name
+            if body.kind == "share":
+                zf.write(share_copy(src, rel, taken.get(rel)), arcname=name)
+            elif not exact and src.suffix.lower() in (".jpg", ".jpeg"):
+                zf.writestr(name, strip_jpeg_gps(src.read_bytes()))
+            else:
+                zf.write(src, arcname=name)
 
     logger.bind(
         event="media.downloaded",

@@ -235,13 +235,15 @@ async def test_the_original_jpeg_loses_its_gps_without_exact_locations(monkeypat
     (tmp_path / "archive").mkdir()
     (tmp_path / "archive" / "a.jpg").write_bytes(buf.getvalue())
 
-    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    # With originals but not exact locations: the real file, minus its GPS.
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_DOWNLOAD_ORIGINALS": None})
     r = await _get("/media/archive/a.jpg")
     assert r.status_code == 200 and r.headers["etag"].endswith('-nogps"')
     assert "private" in r.headers["cache-control"]
     assert not Image.open(io.BytesIO(r.content)).getexif().get_ifd(0x8825)
 
-    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_EXACT_LOCATIONS": "all"})
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_EXACT_LOCATIONS": "all",
+                      "CAN_DOWNLOAD_ORIGINALS": None})
     r = await _get("/media/archive/a.jpg")
     assert r.content == buf.getvalue()
 
