@@ -40,3 +40,29 @@ def test_own_exceptions_beat_roles():
                        {"entitlement": "CAN_EDIT_DESCRIPTIONS", "mode": "grant", "scope": "all"},
                        {"entitlement": "CAN_SEARCH", "mode": "grant", "scope": None}])
     assert effective_entitlements(cur, {"id": "u"}) == {"CAN_EDIT_DESCRIPTIONS": "all", "CAN_SEARCH": None}
+
+
+def test_owner_only_flags_count_for_nobody_else():
+    """Both the role query and the exceptions query skip owner-only flags, so
+    a stray grant of one (made before it was marked) does nothing."""
+    seen = []
+
+    class Spy(FakeCursor):
+        def execute(self, sql, params=None):
+            seen.append(sql)
+            super().execute(sql, params)
+    effective_entitlements(Spy(), {"id": "u"})
+    assert len(seen) == 2 and all("e.owner_only = 0" in q for q in seen)
+
+
+def test_granting_an_owner_only_flag_is_refused():
+    import pytest
+    from fastapi import HTTPException
+    from app.routers.permissions_admin import _check_scope
+
+    class Cur:
+        def execute(self, sql, params=None): pass
+        def fetchone(self): return {"acts_on": None, "owner_only": 1}
+    with pytest.raises(HTTPException) as e:
+        _check_scope(Cur(), "CAN_RUN_JOBS", None)
+    assert e.value.status_code == 409

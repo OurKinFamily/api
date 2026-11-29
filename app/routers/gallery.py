@@ -163,6 +163,11 @@ def build_media_filters(
     return "MATCH (p:Media)", where, params
 
 
+def _legacy_admin(request: Request) -> bool:
+    from app.deps import is_admin_request
+    return is_admin_request(request)
+
+
 def _may_see_hidden(request: Request) -> bool:
     """Hidden photos are left out of the gallery (only — hidden is gallery
     clutter, nothing else). Seeing them needs CAN_VIEW_HIDDEN_PHOTOS; before
@@ -1624,6 +1629,13 @@ def _town_only(out: dict) -> dict:
     return out
 
 
+def _without_guesses(out: dict) -> dict:
+    """The recognizer's "Is this …?" only for CAN_SEE_FACE_GUESSES."""
+    for f in out.get("unidentified") or []:
+        f.pop("suggestion", None)
+    return out
+
+
 def _without_faces(out: dict) -> dict:
     """Who is in the photo and where (CAN_VIEW_FACES): the tagged people, the
     unnamed faces and their guesses, the dismissed ones, and the count. The
@@ -1656,6 +1668,8 @@ async def media_detail(request: Request, path: str = Query(...)):
         _town_only(out)
     if not can(request, "CAN_VIEW_FACES"):
         _without_faces(out)
+    elif not can(request, "CAN_SEE_FACE_GUESSES", legacy=_legacy_admin(request)):
+        _without_guesses(out)
     return out if can(request, "CAN_VIEW_PHOTO_INFO") else _without_photo_info(out)
 
 
@@ -1695,7 +1709,8 @@ async def _media_detail(path: str) -> dict:
                        person.known_as AS known_as, person.avatar AS avatar,
                        person.birth_date AS birth_date,
                        person.birth_date_precision AS birth_date_precision,
-                       rel.face_index AS face_index, rel.crop_path AS crop_path
+                       rel.face_index AS face_index, rel.crop_path AS crop_path,
+                       rel.tagged_by AS tagged_by
                 ORDER BY person.name
                 """,
                 path=path,

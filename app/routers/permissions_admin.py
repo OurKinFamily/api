@@ -43,10 +43,12 @@ def _log(request: Request, event: str, msg: str, **kw):
 
 def _check_scope(cur, key: str, scope: str | None) -> str | None:
     """The scope to store for this entitlement, or 422. Plain on/off flags take none."""
-    cur.execute("SELECT acts_on FROM entitlements WHERE `key` = %s AND status = 'active'", (key,))
+    cur.execute("SELECT acts_on, owner_only FROM entitlements WHERE `key` = %s AND status = 'active'", (key,))
     row = cur.fetchone()
     if not row:
         raise HTTPException(404, f"No such permission: {key}")
+    if row["owner_only"]:
+        raise HTTPException(409, "That one is owner-only for now.")
     if row["acts_on"] is None:
         return None
     scope = scope or "all"
@@ -65,7 +67,7 @@ async def catalog(request: Request):
 
     def work():
         with tx() as cur:
-            cur.execute("SELECT `key`, label, description, group_name, acts_on FROM entitlements"
+            cur.execute("SELECT `key`, label, description, group_name, acts_on, owner_only FROM entitlements"
                         " WHERE status = 'active' ORDER BY sort_order, `key`")
             ents = cur.fetchall()
             cur.execute("SELECT acts_on, `key`, label FROM scopes ORDER BY acts_on, sort_order")
@@ -75,7 +77,8 @@ async def catalog(request: Request):
     groups: dict[str, list] = {}
     for e in ents:
         groups.setdefault(e["group_name"], []).append(
-            {"key": e["key"], "label": e["label"], "description": e["description"], "acts_on": e["acts_on"]})
+            {"key": e["key"], "label": e["label"], "description": e["description"], "acts_on": e["acts_on"],
+             "owner_only": bool(e["owner_only"])})
     by_kind: dict[str, list] = {}
     for s in scopes:
         by_kind.setdefault(s["acts_on"], []).append({"key": s["key"], "label": s["label"]})
