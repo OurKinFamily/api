@@ -1025,6 +1025,42 @@ async def download_selection(request: Request, body: DownloadBody):
     )
 
 
+# Repair (scratch and dust removal) is for scanned prints, and only up to a
+# size the graphics card can hold. The biggest success so far was 5.8 MP; a
+# 24.5 MP phone photo ran it out of memory (2026-11-29). Raise this once a
+# bigger scan is proven to work.
+REPAIR_MAX_MP = 8.0
+
+
+async def _repairable(session, path: str) -> dict:
+    """{ok, reason}: may this photo be repaired, and if not, why — in words.
+
+    A scan is anything labelled Heritage, or a photo with no camera
+    information dated before 2000 (a print that was scanned, not a digital
+    photo). Old prints missing the Heritage label are why the second rule
+    exists; tagging them properly would make it unnecessary.
+    """
+    rec = await (await session.run(
+        """
+        MATCH (m:Media {path: $path})
+        RETURN m:Heritage AS heritage, m:Video AS video, m.camera_make AS make,
+               m.timestamp AS ts, m.width AS w, m.height AS h
+        """, path=path)).single()
+    if not rec:
+        return {"ok": False, "reason": "Photo not found."}
+    if rec["video"]:
+        return {"ok": False, "reason": "Videos can't be repaired."}
+    scan = rec["heritage"] or (rec["make"] is None and (rec["ts"] or "9999") < "2000")
+    if not scan:
+        return {"ok": False, "reason": "Repair is for scanned prints, and this looks like a "
+                                       "photo taken on a camera or phone."}
+    mp = (rec["w"] or 0) * (rec["h"] or 0) / 1e6
+    if mp > REPAIR_MAX_MP:
+        return {"ok": False, "reason": f"Too large to repair ({mp:.1f} MP — the most it can "
+                                       f"take is {REPAIR_MAX_MP:g} MP)."}
+    return {"ok": True, "reason": None}
+
+
 @router.post("/media/restore")
 async def restore_preview(request: Request, path: str = Query(...)):
     """Restore a photograph — to a PREVIEW, leaving the original alone.
@@ -1035,6 +1071,13 @@ async def restore_preview(request: Request, path: str = Query(...)):
     somebody should see it first.
     """
     from app.services.restore import make_preview
+
+    # Checked before the graphics card is touched — a refusal here costs
+    # nothing, a run that won't fit costs minutes and then fails.
+    async with get_session() as session:
+        check = await _repairable(session, path)
+    if not check["ok"]:
+        raise HTTPException(400, check["reason"])
 
     try:
         result = await asyncio.to_thread(make_preview, settings.photos_root, path)
@@ -1546,6 +1589,9 @@ async def _media_detail(path: str) -> dict:
             node_rec = await node_res.single()
             if node_rec:
                 media_node = dict(node_rec["p"])
+            # Whether Repair can run here, and why not — so the button can
+            # say so rather than spending minutes finding out.
+            base["repair"] = await _repairable(session, path)
     except Exception as e:
         log.warning(f"Neo4j query failed for {path}: {e}")
 
