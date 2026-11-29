@@ -253,3 +253,27 @@ async def test_the_original_jpeg_loses_its_gps_without_exact_locations(monkeypat
 async def test_without_the_map_the_pins_are_refused(monkeypatch, path):
     _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_EXACT_LOCATIONS": "all"})
     assert (await _get(path)).status_code == 403
+
+
+# ── CAN_VIEW_FACES ─────────────────────────────────────────────────────────
+# Who is in the photo, and where, comes out of the detail payload.
+
+DETAIL.update(
+    people=[{"id": "p9", "name": "Cayce", "bbox": [1, 2, 3, 4]}],
+    unidentified=[{"face_index": 2, "bbox": [5, 6, 7, 8], "suggestion": {"name": "Henry"}}],
+    dismissed=[{"face_index": 3}], face_count=3,
+)
+
+
+async def test_without_faces_nobody_is_named_or_placed(detail, monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    d = (await _get("/gallery/detail?path=archive/2020/01/a.jpg")).json()
+    assert d["people"] == [] and d["unidentified"] == [] and d["dismissed"] == []
+    assert d["face_count"] is None
+    assert "Cayce" not in str(d) and "Henry" not in str(d)
+
+
+async def test_with_faces_they_come_back(detail, monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_FACES": "all"})
+    d = (await _get("/gallery/detail?path=archive/2020/01/a.jpg")).json()
+    assert d["people"][0]["name"] == "Cayce" and d["face_count"] == 3

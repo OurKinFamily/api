@@ -1308,6 +1308,16 @@ def _town_only(out: dict) -> dict:
     return out
 
 
+def _without_faces(out: dict) -> dict:
+    """Who is in the photo and where (CAN_VIEW_FACES): the tagged people, the
+    unnamed faces and their guesses, the dismissed ones, and the count. The
+    face-crop files themselves stay reachable — they are pieces of a photo
+    this person may already see, and person avatars are made of them; it is
+    the naming and placing that the flag guards."""
+    out.update(people=[], unidentified=[], dismissed=[], face_count=None)
+    return out
+
+
 PHOTO_INFO_MEDIA_KEYS = ("format", "megapixels", "orientation",
                          "dominantColor", "meanColor", "salientColor")
 
@@ -1328,6 +1338,8 @@ async def media_detail(request: Request, path: str = Query(...)):
     out.pop("sidecar", None)
     if not can(request, "CAN_VIEW_EXACT_LOCATIONS"):
         _town_only(out)
+    if not can(request, "CAN_VIEW_FACES"):
+        _without_faces(out)
     return out if can(request, "CAN_VIEW_PHOTO_INFO") else _without_photo_info(out)
 
 
