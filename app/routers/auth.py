@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from app.auth import sessions
 from app.auth.secrets import check_password, hash_password, hash_token, new_token, password_problem
 from app.config import settings
+from app.services import email as mail
 from app.db.neo4j import get_session
 from app.db.users import audit, tx
 from app.deps import current_user, is_owner_request
@@ -32,28 +33,24 @@ RESET_HOURS = 1
 BAD_LOGIN = "That email and password don't match. Check both and try again."
 
 
+def _ctx(request: Request) -> dict:
+    return {"by": getattr(request.state, "user_email", None),
+            "request_id": getattr(request.state, "request_id", None)}
+
+
 def _log(request: Request, event: str, msg: str, **kw):
     logger.bind(event=event, by=getattr(request.state, "user_email", None),
                 request_id=getattr(request.state, "request_id", None), **kw).info(msg)
-
-
-def _email_out(request: Request, to: str, subject: str, link: str):
-    """Stand-in for real email (Resend, later).
-
-    The link carries a sign-in token, and tokens never go into shipped logs
-    (LOGGING.md → secrets). So it's printed only when running locally, where
-    the log is a terminal; deployed, the line says an email would have gone
-    and leaves the link out (the owner still sees invite links in the dialog).
-    """
-    local = settings.app_base_url.startswith(("http://localhost", "http://127.0.0.1"))
-    shown = f": {link}" if local else " (link withheld from shipped logs)"
-    _log(request, "email.would_send", f"EMAIL to {to} — {subject}{shown}", to=to)
 
 
 async def _person_name(person_id: str) -> str | None:
     async with get_session() as s:
         rec = await (await s.run("MATCH (p:Person {id: $id}) RETURN p.name AS name", id=person_id)).single()
     return rec["name"] if rec else None
+
+
+def _first_name(full: str) -> str:
+    return (full or "").split()[0] if (full or "").strip() else "there"
 
 
 def _norm(email: str) -> str:
@@ -173,9 +170,12 @@ async def create_invite(body: NewInvite, request: Request):
     if not invite_id:
         raise HTTPException(409, "Someone already has an account with that email.")
     link = f"{settings.app_base_url}/auth/invite/{raw}"
-    _email_out(request, email, f"You're invited to the family archive ({name})", link)
-    _log(request, "user.invited", f"invited {email} as {name}", invite_id=str(invite_id), email=email)
-    return {"id": str(invite_id), "link": link}
+    subject, text, html_body = mail.invite(_first_name(name), link)
+    emailed = await mail.send(email, subject, text, html_body, link=link, ctx=_ctx(request))
+    _log(request, "user.invited", f"invited {email} as {name}", invite_id=str(invite_id), email=email,
+         emailed=emailed)
+    # The owner still gets the link, to copy by hand if the email didn't go.
+    return {"id": str(invite_id), "link": link, "emailed": emailed}
 
 
 def _open_invite(cur, raw: str):
@@ -264,8 +264,9 @@ async def forgot_password(body: Forgot, request: Request):
             return True
 
     if await run_in_threadpool(work):
-        _email_out(request, email, "Choose a new password",
-                   f"{settings.app_base_url}/auth/reset-password/{raw}")
+        link = f"{settings.app_base_url}/auth/reset-password/{raw}"
+        subject, text, html_body = mail.reset(link, RESET_HOURS)
+        await mail.send(email, subject, text, html_body, link=link, ctx=_ctx(request))
     # Same answer either way — never reveal who has an account.
     return {"ok": True}
 
