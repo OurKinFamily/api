@@ -29,7 +29,7 @@ from app.config import settings
 from app.deps import current_email, current_user
 from app.log import logger
 
-FIELDS = ("date", "place", "caption", "hidden")
+FIELDS = ("date", "place", "caption", "hidden", "heritage")
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi"}
 
 _READ = {
@@ -42,6 +42,9 @@ _READ = {
     "caption": "MATCH (m:Media {path: $path}) RETURN {description: m.description} AS v",
     "hidden": """MATCH (m:Media {path: $path})
                  RETURN {hidden: coalesce(m.hidden, false), reason: m.hidden_reason} AS v""",
+    # Whether a photo is heritage (a scanned print, an old family picture) is
+    # its :Heritage label, not a property — app#129 labels the ones missed.
+    "heritage": "MATCH (m:Media {path: $path}) RETURN {heritage: m:Heritage} AS v",
 }
 
 _APPLY = {
@@ -57,6 +60,10 @@ _APPLY = {
     "hidden": """MATCH (m:Media {path: $path})
                  SET m.hidden = $v.hidden, m.hidden_reason = $v.reason
                  RETURN m.path AS path""",
+    "heritage": """MATCH (m:Media {path: $path})
+                   FOREACH (_ IN CASE WHEN $v.heritage THEN [1] ELSE [] END | SET m:Heritage)
+                   FOREACH (_ IN CASE WHEN $v.heritage THEN [] ELSE [1] END | REMOVE m:Heritage)
+                   RETURN m.path AS path""",
 }
 
 
