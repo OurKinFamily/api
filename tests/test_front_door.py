@@ -58,3 +58,13 @@ async def test_a_session_gets_through(monkeypatch):
                            cookies={"ourkin_session": "x"}) as c:
         r = await c.get("/groups/types")
     assert r.status_code == 200
+
+
+def test_a_deployed_stack_without_the_users_db_refuses_to_start(monkeypatch):
+    from app.main import check_own_auth
+    monkeypatch.setattr(settings, "require_own_auth", True)
+    monkeypatch.setattr(settings, "users_db_url", None)
+    with pytest.raises(RuntimeError, match="refusing to start open"):
+        check_own_auth()
+    monkeypatch.setattr(settings, "users_db_url", "mysql://fake")
+    check_own_auth()                       # configured: starts
