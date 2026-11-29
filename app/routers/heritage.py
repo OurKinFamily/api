@@ -158,10 +158,21 @@ def _collection_record(rec: dict) -> dict:
 # Privacy is inherited: a collection is hidden from family viewers if it OR any
 # ancestor is private. Without this a child of a private parent would still be
 # reachable by its own URL.
+#
+# Private = its owner's (Stephen, 2026-11-29, AUTH-NOTES "Private — REVISED"):
+# the person a scrapbook belongs to always sees it, nested ones included —
+# Cayce's own journals are hers to read. Every query using this passes
+# $me_pid (the viewer's person, or a value matching no one).
 _VISIBLE = (
-    "NOT EXISTS { MATCH (c)-[:PART_OF*0..]->(a:Collection) "
-    "WHERE coalesce(a.private, false) }"
+    "(NOT EXISTS { MATCH (c)-[:PART_OF*0..]->(a:Collection) "
+    "WHERE coalesce(a.private, false) } "
+    "OR EXISTS { MATCH (c)-[:PART_OF*0..]->(:Collection)-[:BELONGS_TO]->(:Person {id: $me_pid}) })"
 )
+
+
+def _me_pid(request: Request) -> str:
+    from app.deps import current_user
+    return (current_user(request) or {}).get("person_id") or "__nobody__"
 
 
 # ── Every scrapbook ────────────────────────────────────────────────────────────
@@ -190,7 +201,7 @@ async def all_collections(request: Request,
                    p.id AS person_id, p.name AS person_name, p.known_as AS person_known_as,
                    p.avatar AS person_avatar
             ORDER BY earliest, c.name
-            """, ids=scope_people(request))).data()
+            """, ids=scope_people(request), me_pid=_me_pid(request))).data()
     out = []
     for r in rows:
         rec = _collection_record(r)
@@ -237,7 +248,7 @@ async def get_collections(person_id: str, request: Request):
             // a null earliest and Cypher sorts nulls last, which is what we want.
             ORDER BY earliest, c.name
             """,
-            id=person_id,
+            id=person_id, me_pid=_me_pid(request),
         )
         records = await result.data()
         return [_collection_record(r) for r in records]
@@ -333,7 +344,7 @@ async def get_collection(collection_id: str, request: Request):
         if not is_admin_request(request):
             vis = await session.run(
                 f"MATCH (c:Collection {{id: $id}}) RETURN {_VISIBLE} AS visible",
-                id=collection_id,
+                id=collection_id, me_pid=_me_pid(request),
             )
             vrec = await vis.single()
             if not vrec or not vrec["visible"]:
@@ -369,7 +380,7 @@ async def get_collection(collection_id: str, request: Request):
                    min(dm.content_date) AS earliest, min(dm.path) AS first_path
             ORDER BY earliest, c.name
             """,
-            id=collection_id,
+            id=collection_id, me_pid=_me_pid(request),
         )
         data["children"] = [
             _collection_record(r) for r in await kids_result.data()
@@ -454,7 +465,7 @@ async def get_collection_items(collection_id: str, request: Request):
         result = await session.run(
             f"MATCH (c:Collection {{id: $id}}) "
             f"RETURN c.is_series AS is_series, NOT ({_VISIBLE}) AS hidden",
-            id=collection_id,
+            id=collection_id, me_pid=_me_pid(request),
         )
         rec = await result.single()
         if not rec:

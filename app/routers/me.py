@@ -42,6 +42,28 @@ async def _require_user_id(request: Request) -> str:
 # ── Favorites ────────────────────────────────────────────────────────────────
 
 
+@router.get("/favoriters")
+async def favoriters(request: Request):
+    """Who else has favorites you may browse (issue #138: "Favorited by
+    others"): people in your scope with at least one favorite you can see,
+    most first. Needs CAN_VIEW_OTHERS_FAVORITES; without it, nobody."""
+    from app.auth.scope import people_where, photo_where
+    if not can(request, "CAN_VIEW_OTHERS_FAVORITES", legacy=is_admin_request(request)):
+        return []
+    me_ = (current_user(request) or {}).get("person_id")
+    pc, pp = people_where(request, "p")
+    mc, mp = photo_where(request, "m")
+    where = " AND ".join(x for x in ("($me IS NULL OR p.id <> $me)", pc, mc) if x)
+    async with get_session() as session:
+        rows = await (await session.run(
+            f"""
+            MATCH (p:Person)-[:FAVORITED]->(m:Media) WHERE {where}
+            RETURN p.id AS id, p.name AS name, p.known_as AS known_as, p.avatar AS avatar, count(m) AS count
+            ORDER BY count DESC, name
+            """, me=me_, **pp, **mp)).data()
+    return rows
+
+
 @router.get("/favorites/paths")
 async def favorites_paths(request: Request, viewer_id: str | None = None) -> list[str]:
     """Lightweight: just the set of favorited Media paths. Used to hydrate UI

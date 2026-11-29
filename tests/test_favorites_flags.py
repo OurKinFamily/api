@@ -113,3 +113,13 @@ async def test_someone_elses_needs_the_flag():
 
 async def test_no_favorites_filter_means_none():
     assert await _favoriting_person(_Req(_user({})), False, None) is None
+
+
+async def test_others_favorites_list_needs_the_flag(monkeypatch):
+    # #138: without CAN_VIEW_OTHERS_FAVORITES the "Favorited by others" list is empty.
+    import app.routers.me as me_mod
+    monkeypatch.setattr(me_mod, "can", lambda request, key, legacy=True: False)
+    class _Req:
+        state = type("S", (), {"user": None, "user_email": None})()
+        headers = {}
+    assert await me_mod.favoriters(_Req()) == []
