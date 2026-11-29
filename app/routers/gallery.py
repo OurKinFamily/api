@@ -160,11 +160,22 @@ def build_media_filters(
     return "MATCH (p:Media)", where, params
 
 
-async def _favoriting_person(request: Request) -> str:
-    """Whose favourites. Reuses the same identity the favourites endpoints
-    use, so the page and the heart on a tile always mean the same person."""
+async def _favoriting_person(request: Request, favorites: bool = True,
+                             favorites_of: str | None = None) -> str | None:
+    """Whose favorites, if any. `favorites` means the asker's own — the same
+    identity the heart endpoints use, so the page and the heart on a tile
+    always mean the same person. `favorites_of` names someone else (the
+    Favorites tab on a person page): fine for your own Person, otherwise it
+    needs CAN_VIEW_OTHERS_FAVORITES (admin-only before sessions)."""
+    from app.deps import is_admin_request
     from app.routers.me import _require_user_id
-    return await _require_user_id(request)
+    if favorites_of:
+        user = getattr(request.state, "user", None)
+        own = bool(user and user.get("person_id") == favorites_of)
+        if not own and not can(request, "CAN_VIEW_OTHERS_FAVORITES", legacy=is_admin_request(request)):
+            raise HTTPException(403, "Not allowed")
+        return favorites_of
+    return await _require_user_id(request) if favorites else None
 
 
 @router.get("")
@@ -186,9 +197,10 @@ async def list_media(
     camera_model:   Optional[str] = Query(default=None),       # exact camera_model match
     unassigned_faces: bool        = Query(default=False),      # only media with detected-but-unassigned faces
     favorites:      bool          = Query(default=False),      # only the signed-in person's favourites
+    favorites_of:   Optional[str] = Query(default=None),       # only this person's favorites
     request:        Request       = None,
 ):
-    favorited_by = await _favoriting_person(request) if favorites else None
+    favorited_by = await _favoriting_person(request, favorites, favorites_of)
     if not can(request, "CAN_VIEW_PHOTO_INFO"):
         camera_model = None     # filtering by camera would tell you the camera
     match, where, filter_params = build_media_filters(
@@ -280,6 +292,7 @@ async def media_counts(
     gps:            str           = Query(default="both"),
     camera_model:   Optional[str] = Query(default=None),
     favorites:      bool          = Query(default=False),
+    favorites_of:   Optional[str] = Query(default=None),
     request:        Request       = None,
 ):
     """How many media items fall in each date bucket, newest first.
@@ -304,7 +317,7 @@ async def media_counts(
     if not can(request, "CAN_VIEW_PHOTO_INFO"):
         camera_model = None     # mirrors /gallery, so the counts agree
     match, where, params = build_media_filters(
-        favorited_by=await _favoriting_person(request) if favorites else None,
+        favorited_by=await _favoriting_person(request, favorites, favorites_of),
         min_confidence=min_confidence, confidence=confidence,
         include_hidden=include_hidden, media_type=media_type,
         person_ids=person_ids, gps=gps, camera_model=camera_model,
