@@ -22,3 +22,12 @@ from app.deps import ADMIN_EMAILS  # noqa: E402
 @pytest.fixture(autouse=True)
 def _signed_in_as_admin(monkeypatch):
     monkeypatch.setenv("DEV_USER_EMAIL", next(iter(ADMIN_EMAILS)))
+
+
+@pytest.fixture(autouse=True)
+def _own_auth_off_unless_asked(monkeypatch):
+    """The local .env configures the users DB, which turns own auth on (every
+    request needs a session). Tests start in the pre-sessions world; the ones
+    about sessions set settings.users_db_url themselves."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "users_db_url", None)

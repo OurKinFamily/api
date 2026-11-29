@@ -33,7 +33,20 @@ def current_email(request: Request) -> str | None:
     user = current_user(request)
     if user:
         return user["email"]
+    # With own auth on, only a session says who you are. The Cloudflare
+    # header can be sent by anyone once Access is gone, and DEV_USER_EMAIL is
+    # a dev convenience — neither may stand in for signing in.
+    if own_auth_on():
+        return None
     return request.headers.get(CF_EMAIL_HEADER) or os.environ.get("DEV_USER_EMAIL") or None
+
+
+def own_auth_on() -> bool:
+    """Own sign-in is in charge wherever the users DB is configured (staging,
+    prod, a dev box with it set). Then every request needs a session
+    (app.middleware.auth) and nothing else identifies anyone."""
+    from app.config import settings
+    return bool(settings.users_db_url)
 
 
 def can(request: Request, key: str, legacy: bool = True) -> bool:
