@@ -5,7 +5,7 @@ from app.log import logger
 from app.middleware.auth import AuthMiddleware
 from app.middleware.request_log import RequestLogMiddleware
 from app.middleware.session import SessionMiddleware
-from app.routers import auth
+from app.routers import auth, users_admin
 from app.routers import people, media, jobs, gallery, faces, admin, places, groups, suggestions, heritage, me, albums, search
 
 
@@ -30,6 +30,7 @@ app.add_middleware(RequestLogMiddleware)
 app.add_middleware(SessionMiddleware)
 
 app.include_router(auth.router)
+app.include_router(users_admin.router)
 app.include_router(people.router)
 app.include_router(media.router)
 app.include_router(jobs.router)
