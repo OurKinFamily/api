@@ -22,6 +22,16 @@ def _guard_photo(path: str, request: Request) -> None:
     if path.split("/", 1)[0] not in NOT_PHOTOS and not can(request, "CAN_VIEW_PHOTOS"):
         raise HTTPException(status_code=403, detail="Not allowed")
 
+
+def _guard_video(path: str, request: Request) -> None:
+    """403 if PATH is a playable video and the asker may not play videos.
+
+    Wherever the clip lives — archive or a biography's heritage film. Its
+    poster is a .jpg, so the still stays visible under CAN_VIEW_PHOTOS.
+    """
+    if Path(path).suffix.lower() in VIDEO_EXTS and not can(request, "CAN_PLAY_VIDEOS"):
+        raise HTTPException(status_code=403, detail="Not allowed")
+
 router = APIRouter(prefix="/media", tags=["media"])
 
 # `immutable` was a promise these bytes never change, and it was false: a photo
@@ -166,6 +176,7 @@ async def serve_thumb(path: str, request: Request):
 @router.get("/vtt/{path:path}")
 async def serve_vtt(path: str, request: Request):
     _guard_photo(path, request)
+    _guard_video(path, request)
     # path is the video path; the .srt sits next to it (video stem + .srt)
     video = (settings.photos_root / path).resolve()
     try:
@@ -229,6 +240,7 @@ async def serve_medium(path: str, request: Request):
 @router.get("/{path:path}")
 async def serve_media(path: str, request: Request):
     _guard_photo(path, request)
+    _guard_video(path, request)
     full_path = settings.photos_root / path
     if not full_path.exists() or not full_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")

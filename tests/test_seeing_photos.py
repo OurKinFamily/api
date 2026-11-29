@@ -1,4 +1,4 @@
-"""CAN_VIEW_PHOTOS: the first entitlement the api actually enforces.
+"""The "Seeing photos" entitlements, enforced. CAN_VIEW_PHOTOS first:
 
 A signed-in person without the flag gets 403 from the gallery and from every
 archive photo file (thumb, medium, full size, subtitles), and an empty photo
@@ -85,3 +85,31 @@ async def test_other_trees_are_not_photos(no_photos, path):
 async def test_a_person_page_opens_with_no_photographs(no_photos):
     r = await _get("/people/p1/photos")
     assert r.status_code == 200 and r.json() == {"total": 0, "paths": []}
+
+
+# ── CAN_PLAY_VIDEOS ────────────────────────────────────────────────────────
+# The clip itself and its subtitles are refused; its poster (a .jpg) is not,
+# so the still keeps showing for someone who may see photos.
+
+@pytest.fixture
+def photos_no_videos(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "photos_root", tmp_path)
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+
+
+@pytest.mark.parametrize("path", [
+    "/media/archive/2020/01/clip.mov", "/media/archive/2020/01/clip.MP4",
+    "/media/heritage/young/reels/reel-3.mp4", "/media/vtt/archive/2020/01/clip.mov",
+])
+async def test_without_videos_the_clip_is_refused(photos_no_videos, path):
+    assert (await _get(path)).status_code == 403
+
+
+async def test_without_videos_the_poster_still_shows(photos_no_videos):
+    assert (await _get("/media/archive/2020/01/clip.mov.poster.jpg")).status_code == 404
+
+
+async def test_with_videos_the_clip_gets_through(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "photos_root", tmp_path)
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_PLAY_VIDEOS": "all"})
+    assert (await _get("/media/archive/2020/01/clip.mov")).status_code == 404
