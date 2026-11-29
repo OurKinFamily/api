@@ -211,6 +211,10 @@ async def _favoriting_person(request: Request, favorites: bool = True,
         own = bool(user and user.get("person_id") == favorites_of)
         if not own and not can(request, "CAN_VIEW_OTHERS_FAVORITES", legacy=is_admin_request(request)):
             raise HTTPException(403, "Not allowed")
+        # Someone outside their scope doesn't exist for them — nor do their favorites.
+        from app.auth.scope import can_see_person
+        if not can_see_person(request, favorites_of):
+            raise HTTPException(404, "Person not found")
         return favorites_of
     return await _require_user_id(request) if favorites else None
 

@@ -69,7 +69,7 @@ def susan(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "photos_root", tmp_path)
     monkeypatch.setattr(session_mod, "_resolve", lambda raw: _user())
 
-    async def visible(ids):
+    async def visible(ids, me=None):
         return {"archive/2026/11/mine.jpg"}
     monkeypatch.setattr(scope, "visible_paths", visible)
 
@@ -171,3 +171,22 @@ async def test_the_map_narrows_to_part_of_their_family(monkeypatch):
     owner = _Req(_user(owner=True))
     assert await scope.people_for(owner, "all") is None
     assert await scope.people_for(owner, "extended") == ["p-cousin", "p-mom", "p-susan"]
+
+
+def test_a_private_scrapbook_is_still_its_owners():
+    from app.routers.heritage import _VISIBLE, _me_pid
+    assert "coalesce(a.private, false)" in _VISIBLE           # private stays hidden from others…
+    assert "BELONGS_TO]->(:Person {id: $me_pid})" in _VISIBLE  # …but not from the one it belongs to
+    assert _me_pid(_Req(_user())) == "p-susan"
+    assert _me_pid(_Req(None)) == "__nobody__"                 # nobody signed in matches no one
+
+
+async def test_their_own_private_scrapbook_pages_load(monkeypatch):
+    seen = {}
+
+    async def visible(ids, me=None):
+        seen["me"] = me
+        return {"archive/heritage/journal/p1.jpg"} if me == "p-susan" else set()
+    monkeypatch.setattr(scope, "visible_paths", visible)
+    assert await scope.can_see(_Req(_user()), "archive/heritage/journal/p1.jpg")
+    assert seen["me"] == "p-susan"

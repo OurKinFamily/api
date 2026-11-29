@@ -207,8 +207,11 @@ def _archive_path(path: str) -> str:
     return "archive/" + path
 
 
-async def visible_paths(ids: list[str]) -> set[str]:
-    key = tuple(sorted(ids))
+async def visible_paths(ids: list[str], me: str | None = None) -> set[str]:
+    """Paths of photos any of IDS is in, plus the contents of their (non-
+    private) scrapbooks — and of ME's own scrapbooks, private ones included
+    (a private scrapbook is still its owner's)."""
+    key = (tuple(sorted(ids)), me)
     hit = _PATHS.get(key)
     if hit and time.monotonic() - hit[0] < _TTL:
         return hit[1]
@@ -216,7 +219,7 @@ async def visible_paths(ids: list[str]) -> set[str]:
     async with get_session() as s:
         rows = await (await s.run(
             "MATCH (x:Person)-[:APPEARS_IN]->(m:Media) WHERE x.id IN $ids RETURN DISTINCT m.path AS p",
-            ids=list(key))).data()
+            ids=list(key[0]))).data()
         # A scrapbook's contents follow the scrapbook (Stephen, 2026-11-29):
         # home movies of their family are theirs to watch even when nobody
         # they can see is tagged in them. Not private scrapbooks, or anything
@@ -227,7 +230,13 @@ async def visible_paths(ids: list[str]) -> set[str]:
             WHERE x.id IN $ids
               AND NOT EXISTS { MATCH (c)-[:PART_OF*0..]->(a:Collection) WHERE coalesce(a.private, false) }
             RETURN DISTINCT m.path AS p
-            """, ids=list(key))).data()
+            """, ids=list(key[0]))).data()
+        if me:
+            rows += await (await s.run(
+                """
+                MATCH (:Person {id: $me})<-[:BELONGS_TO]-(:Collection)<-[:PART_OF*0..]-(:Collection)-[:CONTAINS]->(m:Media)
+                RETURN DISTINCT m.path AS p
+                """, me=me)).data()
     paths = {r["p"] for r in rows if r["p"]}
     _PATHS[key] = (time.monotonic(), paths)
     return paths
@@ -239,7 +248,8 @@ async def can_see(request: Request, path: str) -> bool:
         return True
     if ids == [NOBODY]:
         return False
-    return _archive_path(path) in await visible_paths(ids)
+    me = (current_user(request) or {}).get("person_id")
+    return _archive_path(path) in await visible_paths(ids, me)
 
 
 def can_see_person(request: Request, person_id: str) -> bool:
