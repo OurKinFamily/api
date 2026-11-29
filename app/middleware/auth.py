@@ -1,9 +1,10 @@
 """Authorization middleware.
 
-Authentication happens at the edge: Cloudflare Access gates the tunnel, so every
-request that reaches the backend already carries a verified family email in the
-`Cf-Access-Authenticated-User-Email` header (see app.deps.current_email, which
-also has a dev fallback so local runs aren't locked out).
+Authentication: with own auth on (the users DB configured — staging, prod),
+every request needs a session; without one, only /auth/* answers, and the
+Cloudflare Access header is ignored (anyone can send it once Access is gone).
+Without the users DB (tests, an old dev shell) the pre-sessions world still
+applies: the Cloudflare header, or DEV_USER_EMAIL.
 
 This layer is *authorization*. The archive is a read-only experience for family
 members and a read-write one for the owner. So: every mutating request
@@ -17,7 +18,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from app.deps import can_see_gallery, current_email, current_user, is_admin_email, is_owner_request
+from app.deps import can_see_gallery, current_email, current_user, is_admin_email, is_owner_request, own_auth_on
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -32,6 +33,13 @@ READ_ONLY_WRITE_PATHS = {"/search", "/api/search"}
 # limit). Exact paths, or prefixes ending in "/" for the token-carrying ones.
 PUBLIC_WRITE_PATHS = {"/auth/login", "/auth/logout", "/auth/forgot-password", "/auth/request-access"}
 PUBLIC_WRITE_PREFIXES = ("/auth/invite/", "/auth/reset-password/")
+
+
+def _sign_in_path(path: str) -> bool:
+    """/auth/* — signing in, invitations, resets, request access, who-am-I.
+    Open to the signed-out; each endpoint checks for itself."""
+    path = path.removeprefix("/api")
+    return path == "/auth" or path.startswith("/auth/")
 
 
 def _public_write(path: str) -> bool:
@@ -100,6 +108,13 @@ GALLERY_WRITE_PREFIXES = ("/gallery/upload", "/api/gallery/upload")
 
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
+        # The front door (Stephen, 2026-11-29: no Cloudflare Access anywhere).
+        # With own auth on, a request without a session gets nothing but the
+        # sign-in endpoints — which do their own checking.
+        if (own_auth_on() and current_user(request) is None
+                and request.method != "OPTIONS" and not _sign_in_path(request.url.path)):
+            return JSONResponse(status_code=401, content={"detail": "Sign in first."})
+
         email = current_email(request)
         # Make the resolved email available to handlers/logging.
         request.state.user_email = email
