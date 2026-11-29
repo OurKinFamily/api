@@ -1772,11 +1772,19 @@ async def me(request: Request):
     email = _current_email(request)
     if not email:
         return {"email": None, "person": None}
+    # A signed-in account names its Person outright (users.person_id); only a
+    # Cloudflare visitor is matched by email. An invited account's address is
+    # rarely on its Person node, so matching by email left it with no person —
+    # no avatar in the header, no link home.
+    from app.deps import current_user
+    user = current_user(request)
+    match, key = (("p.id = $key", user["person_id"]) if user and user.get("person_id")
+                  else ("p.email = $key", email))
     async with get_session() as session:
         result = await session.run(
-            "MATCH (p:Person {email: $email}) "
+            f"MATCH (p:Person) WHERE {match} "
             "RETURN p.id AS id, p.name AS name, p.known_as AS known_as, p.avatar AS avatar, p.email AS email",
-            email=email,
+            key=key,
         )
         row = await result.single()
     from app.deps import is_admin_email, can_see_gallery
