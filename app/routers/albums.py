@@ -25,7 +25,7 @@ from app.db.neo4j import get_session
 from app.log import logger
 from app.deps import can, current_email, current_user, is_admin_request, is_owner_request, require
 from app.services import person_history
-from app.auth.scope import photo_where
+from app.auth.scope import mark_linkable, photo_where
 
 
 # ── who may do what (decided with Stephen 2026-11-29) ─────────────────────────
@@ -371,7 +371,7 @@ async def get_album(album_id: str, request: Request, limit: int = 500, offset: i
         **a,
         "created_by_id":   meta_row["created_by_id"],
         "created_by_name": meta_row["created_by_name"],
-        "people":          people,
+        "people":          mark_linkable(request, people),
         "items":           items,
         "total":           total,
         "offset":          offset,

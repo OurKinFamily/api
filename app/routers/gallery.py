@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from pydantic import BaseModel, field_validator
 from app.config import settings, with_v
 from app.deps import can, require
-from app.auth.scope import can_see, photo_where
+from app.auth.scope import can_see, mark_linkable, photo_where
 from app.services import changes as history
 from app.db.neo4j import get_session
 from app.log import logger
@@ -67,6 +67,7 @@ def build_media_filters(
     year_from=None, year_to=None, ts_from=None, ts_to=None,
     media_type="all", person_ids=None, undated=False, gps="both",
     camera_model=None, unassigned_faces=False, favorited_by=None, scope=("", {}),
+    circle_id=None,
 ):
     """The gallery's WHERE clause, shared by every endpoint that lists media.
 
@@ -160,12 +161,27 @@ def build_media_filters(
     else:
         match = "MATCH (p:Media)"
 
+    # A circle (Stephen, 2026-11-29): photos with ANY of its members in them.
+    if circle_id:
+        conditions.append("EXISTS { MATCH (:Group {id: $circle_id})<-[:MEMBER_OF]-(:Person)-[:APPEARS_IN]->(p) }")
+        params["circle_id"] = circle_id
+
     # Their scope — which photos exist for them at all (app.auth.scope).
     if scope[0]:
         conditions.append(scope[0])
         params.update(scope[1])
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     return "MATCH (p:Media)", where, params
+
+
+async def _circle_ok(request: Request, circle_id: str | None) -> str | None:
+    """A circle filter only for a circle they may see (its own scope rules);
+    otherwise it doesn't exist for them."""
+    if not circle_id:
+        return None
+    from app.routers.groups import _circle
+    await _circle(request, circle_id, "CAN_VIEW_CIRCLES")
+    return circle_id
 
 
 def _legacy_admin(request: Request) -> bool:
@@ -214,6 +230,7 @@ async def list_media(
     sort:           str           = Query(default="desc"),     # desc | asc
     media_type:     str           = Query(default="all"),      # photo | video | all
     person_ids:     Optional[str] = Query(default=None),       # comma-separated person IDs
+    circle_id:      Optional[str] = Query(default=None),       # photos with any member of this circle
     undated:        bool          = Query(default=False),      # only media with NO timestamp ("0000" bucket)
     gps:            str           = Query(default="both"),     # has | none | both — GPS coordinates present?
     camera_model:   Optional[str] = Query(default=None),       # exact camera_model match
@@ -234,7 +251,7 @@ async def list_media(
         ts_from=ts_from, ts_to=ts_to, media_type=media_type,
         person_ids=person_ids, undated=undated, gps=gps,
         camera_model=camera_model, unassigned_faces=unassigned_faces,
-        scope=photo_where(request, "p"),
+        scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
     )
     params: dict = {"offset": offset, "limit": limit, **filter_params}
 
@@ -315,6 +332,7 @@ async def media_counts(
     only_hidden:    bool          = Query(default=False),   # only media marked hidden
     media_type:     str           = Query(default="all"),
     person_ids:     Optional[str] = Query(default=None),
+    circle_id:      Optional[str] = Query(default=None),
     gps:            str           = Query(default="both"),
     camera_model:   Optional[str] = Query(default=None),
     favorites:      bool          = Query(default=False),
@@ -349,7 +367,7 @@ async def media_counts(
         min_confidence=min_confidence, confidence=confidence,
         include_hidden=include_hidden, only_hidden=only_hidden, media_type=media_type,
         person_ids=person_ids, gps=gps, camera_model=camera_model,
-        scope=photo_where(request, "p"),
+        scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
     )
     # Undated media has no bucket to live in; the grid shows it in its own
     # section, so exclude it here rather than inventing a date.
@@ -1684,6 +1702,7 @@ async def media_detail(request: Request, path: str = Query(...)):
         _without_faces(out)
     elif not can(request, "CAN_SEE_FACE_GUESSES", legacy=_legacy_admin(request)):
         _without_guesses(out)
+    mark_linkable(request, out.get("people"))
     return out if can(request, "CAN_VIEW_PHOTO_INFO") else _without_photo_info(out)
 
 

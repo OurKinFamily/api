@@ -1,15 +1,18 @@
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 
 from app.deps import can, coarse, require
-from app.auth.scope import scope_people
+from app.auth.scope import people_for
 from app.db.neo4j import get_session
 
 router = APIRouter(prefix="/places", tags=["places"])
 
 
 @router.get("/points", dependencies=[require("CAN_VIEW_MAP")])
-async def get_points(request: Request):
-    """Return all photos with GPS as compact [lat, lng, path] tuples."""
+async def get_points(request: Request,
+                     family: str = Query(default="all",
+                                         pattern="^(all|immediate|extended|marriage1|marriage)$")):
+    """Return all photos with GPS as compact [lat, lng, path] tuples — within
+    their scope, and narrowed by the page's family chip."""
     async with get_session() as session:
         result = await session.run(
             """
@@ -17,7 +20,7 @@ async def get_points(request: Request):
             WHERE p.latitude IS NOT NULL AND p.longitude IS NOT NULL
               AND ($scope_ids IS NULL OR EXISTS { MATCH (x:Person)-[:APPEARS_IN]->(p) WHERE x.id IN $scope_ids })
             RETURN p.latitude AS lat, p.longitude AS lng, p.path AS path
-            """, scope_ids=scope_people(request)
+            """, scope_ids=await people_for(request, family)
         )
         records = await result.data()
 

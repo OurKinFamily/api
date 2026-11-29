@@ -10,7 +10,7 @@ PERSON = {
     "known_as": "Stephen",
     "maiden_name": None,
     "former_names": None,
-    "gender": None,
+    "sex": None,
     "birth_date": "1986-04-15",
     "birth_date_precision": "exact",
     "birth_place": None,
@@ -97,3 +97,20 @@ async def test_family_cannot_toggle_bio_private():
         res = await client.patch("/people/person-stephen/bio-private",
                                  json={"bio_private": True}, headers=FAMILY)
     assert res.status_code == 403
+
+
+async def test_sex_changes_only_when_a_save_sends_it():
+    from app.routers.people import PersonUpdate
+    assert "sex" not in PersonUpdate(name="A").model_fields_set
+    assert PersonUpdate(name="A", sex="female").sex == "female"
+    import pydantic, pytest
+    with pytest.raises(pydantic.ValidationError):
+        PersonUpdate(name="A", sex="other")
+
+
+def test_living_changes_only_when_a_save_sends_it():
+    # Regression (2026-11-29): is_living defaulted to True, so a facts edit
+    # from a form that didn't send it marked unknown/passed people as living.
+    from app.routers.people import PersonUpdate
+    u = PersonUpdate(name="A")
+    assert u.is_living is None and "is_living" not in u.model_fields_set

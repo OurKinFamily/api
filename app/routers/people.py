@@ -1,3 +1,4 @@
+from typing import Literal
 import math
 import re
 import uuid
@@ -5,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from app.config import with_v
 from app.db.neo4j import get_session
-from app.deps import can, coarse, is_owner_request, require
+from app.deps import can, coarse, current_user, is_owner_request, require
 from app.services import person_history
 from app.auth.scope import can_see_person, people_where, photo_where, scope_people
 
@@ -98,6 +99,8 @@ async def list_people(request: Request, viewer_id: str | None = None):
         vid = None
         if viewer_id and is_admin_email(email):
             vid = viewer_id
+        elif (current_user(request) or {}).get("person_id"):
+            vid = current_user(request)["person_id"]     # the signed-in account's person
         elif email:
             r = await session.run("MATCH (p:Person {email: $e}) RETURN p.id AS id", e=email)
             row = await r.single()
@@ -155,7 +158,7 @@ async def person_ancestors(person_id: str, generations: int = 5):
     place them without walking a tree, and a missing slot is plainly a gap
     rather than a shorter branch.
 
-    Where a parent's gender is unknown the slots are filled in the order the
+    Where a parent's sex is unknown the slots are filled in the order the
     graph returns them. That is a guess about which side of the chart somebody
     sits on, not about who they are.
     """
@@ -173,7 +176,7 @@ async def person_ancestors(person_id: str, generations: int = 5):
                 MATCH (child:Person {id: row.id})<-[:PARENT_OF]-(parent:Person)
                 RETURN row.slot AS slot, parent.id AS id, parent.name AS name,
                        parent.known_as AS known_as, parent.avatar AS avatar,
-                       parent.gender AS gender,
+                       parent.sex AS sex,
                        parent.birth_date AS birth_date,
                        parent.death_date AS death_date
                 ORDER BY parent.name
@@ -185,14 +188,14 @@ async def person_ancestors(person_id: str, generations: int = 5):
             next_frontier: dict[int, str] = {}
             for row in rows:
                 base = row["slot"] * 2
-                gender = (row.get("gender") or "").lower()
-                if gender.startswith("f"):
+                sex = (row.get("sex") or "").lower()
+                if sex.startswith("f"):
                     slot = base + 1
-                elif gender.startswith("m"):
+                elif sex.startswith("m"):
                     slot = base
                 else:
                     slot = base if base not in people else base + 1
-                # Two parents of the same recorded gender: the second takes the
+                # Two parents of the same recorded sex: the second takes the
                 # empty slot rather than overwriting the first.
                 if slot in people:
                     slot = base if base not in people else base + 1
@@ -212,7 +215,9 @@ async def person_ancestors(person_id: str, generations: int = 5):
 
 
 @router.get("/with-biography", dependencies=[require("CAN_VIEW_PEOPLE")])
-async def people_with_biography(request: Request):
+async def people_with_biography(request: Request,
+                                family: str = Query(default="all",
+                                                    pattern="^(all|immediate|extended|marriage1|marriage)$")):
     """Slim list of people who have a non-empty biography — for the Biographies
     index page. Declared before /{person_id} so it isn't captured as an id."""
     from app.deps import is_admin_request
@@ -230,7 +235,11 @@ async def people_with_biography(request: Request):
             ORDER BY p.name
             """
         )
-        return _in_scope(request, await result.data(), key=lambda r: r["id"])
+        rows = _in_scope(request, await result.data(), key=lambda r: r["id"])
+    # The page's family chips (same as Family and Scrapbooks).
+    from app.auth.scope import narrow_to_family
+    keep = await narrow_to_family(request, family, [r["id"] for r in rows])
+    return rows if keep is None else [r for r in rows if r["id"] in keep]
 
 
 @router.post("/", response_model=Person, status_code=201, dependencies=[require("CAN_ADD_PEOPLE")])
@@ -283,8 +292,14 @@ class PersonUpdate(BaseModel):
     naturalization_date: str | None = None
     naturalization_place: str | None = None
     ssn: str | None = None
-    is_living: bool = True
+    # Changed only when a save sends it (Stephen, 2026-11-29): it used to
+    # default to True, so any edit from a form that didn't send it marked an
+    # unknown — or a passed — person as living.
+    is_living: bool | None = None
     notes: str | None = None
+    # "female" / "male" / null. Changed only when a save sends it, so a save
+    # from elsewhere that doesn't know the field can't blank it.
+    sex: Literal["female", "male"] | None = None
 
 
 FACT_KEYS = [k for k in PersonUpdate.model_fields if k != "ssn"]
@@ -311,7 +326,9 @@ async def update_person(person_id: str, data: PersonUpdate, request: Request):
                 p.immigration_date = $immigration_date, p.immigration_place = $immigration_place,
                 p.naturalization_date = $naturalization_date, p.naturalization_place = $naturalization_place,
                 p.ssn = $ssn,
-                p.is_living = $is_living, p.notes = $notes
+                p.is_living = CASE WHEN $living_sent THEN $is_living ELSE p.is_living END,
+                p.notes = $notes,
+                p.sex = CASE WHEN $sex_sent THEN $sex ELSE p.sex END
             RETURN p
             """,
             id=person_id, name=data.name, known_as=data.known_as,
@@ -324,6 +341,8 @@ async def update_person(person_id: str, data: PersonUpdate, request: Request):
             naturalization_date=data.naturalization_date, naturalization_place=data.naturalization_place,
             ssn=data.ssn,
             is_living=data.is_living, notes=data.notes,
+            sex=data.sex, sex_sent="sex" in data.model_fields_set,
+            living_sent="is_living" in data.model_fields_set,
         )
         record = await result.single()
         if not record:
@@ -340,7 +359,9 @@ async def update_person(person_id: str, data: PersonUpdate, request: Request):
 
 
 @router.get("/year-density", dependencies=[require("CAN_VIEW_PEOPLE")])
-async def people_year_density(min_photos: int = Query(default=30, ge=1)):
+async def people_year_density(request: Request, min_photos: int = Query(default=30, ge=1),
+                              family: str = Query(default="all",
+                                                  pattern="^(all|immediate|extended|marriage1|marriage)$")):
     """Per-person yearly photo counts. Returns one row per person whose
     total >= min_photos: `[{id, name, known_as, avatar, total, points: [{year, count}]}]`.
     Powers the Family page ridgeline view."""
@@ -366,7 +387,13 @@ async def people_year_density(min_photos: int = Query(default=30, ge=1)):
             """,
             min_photos=min_photos,
         )
-        return await res.data()
+        # Same page, same order — only the people in their scope.
+        rows = _in_scope(request, await res.data(), key=lambda r: r["id"])
+    # Then, if asked, only part of the signed-in person's own family. It only
+    # ever narrows: what their scope hides stays hidden.
+    from app.auth.scope import narrow_to_family
+    keep = await narrow_to_family(request, family, [r["id"] for r in rows])
+    return rows if keep is None else [r for r in rows if r["id"] in keep]
 
 
 @router.get("/timeline", dependencies=[require("CAN_VIEW_PEOPLE")])
@@ -800,14 +827,14 @@ def _ordinal(n: int) -> str:
     return f"{n}{s}"
 
 
-def _format_relationship(n: int, m: int, subject_gender: str | None) -> str:
+def _format_relationship(n: int, m: int, subject_sex: str | None) -> str:
     """Map LCA distances to an English relationship label, viewer→subject.
 
     n = viewer's hops up to LCA;  m = subject's hops up to LCA.
-    Gendered terms when subject_gender known; fall back to neutral phrasing.
+    Sexed terms when subject_sex known; fall back to neutral phrasing.
     """
-    male = subject_gender == "male"
-    female = subject_gender == "female"
+    male = subject_sex == "male"
+    female = subject_sex == "female"
     M = lambda f, m, n: f if female else (m if male else n)  # noqa: E731
 
     if n == 0 and m == 0:
@@ -947,7 +974,7 @@ async def relationship_to_viewer(person_id: str, request: Request, viewer_id: st
     Walks PARENT_OF up from both viewer and subject, finds the lowest common
     ancestor, formats the (n, m) hop pair into English (parent / cousin /
     great-grand-uncle / etc), and tags maternal/paternal side using the
-    viewer's parent gender. Spouse + in-law shortcuts handled before the
+    viewer's parent sex. Spouse + in-law shortcuts handled before the
     blood-line walk.
 
     viewer_id: optional override for admin preview-as-person mode.
@@ -959,6 +986,9 @@ async def relationship_to_viewer(person_id: str, request: Request, viewer_id: st
         # Resolve viewer — use viewer_id override if caller is admin
         if viewer_id and is_admin_email(_current_email(request)):
             resolved_viewer_id = viewer_id
+        elif (current_user(request) or {}).get("person_id"):
+            # The signed-in account's own person — what "you" means.
+            resolved_viewer_id = current_user(request)["person_id"]
         else:
             email = _current_email(request)
             if not email:
@@ -1014,24 +1044,24 @@ async def relationship_to_viewer(person_id: str, request: Request, viewer_id: st
         )
         s_anc = {row["id"]: row["dist"] for row in await rsa.data()}
 
-        # Subject's own props (for gendered terms)
-        rsp = await session.run("MATCH (s:Person {id: $sid}) RETURN s.gender AS g", sid=person_id)
+        # Subject's own props (daughter or son, aunt or uncle…)
+        rsp = await session.run("MATCH (s:Person {id: $sid}) RETURN s.sex AS g", sid=person_id)
         subj_row = await rsp.single()
-        subj_gender = subj_row["g"] if subj_row else None
+        subj_sex = subj_row["g"] if subj_row else None
 
         common = set(v_anc) & set(s_anc)
         if common:
             best = min(common, key=lambda x: v_anc[x][0] + s_anc[x])
             n, parent_via = v_anc[best]
             m = s_anc[best]
-            label = _format_relationship(n, m, subj_gender)
+            label = _format_relationship(n, m, subj_sex)
             side = None
             # Side only meaningful for lateral relationships (cousins, uncles, etc.)
             # Not for direct lines: n=0 (your child) or m=0 (your parent/grandparent).
             # Siblings (n==1, m==1) share both parents so side is arbitrary too.
             if parent_via and n >= 1 and m >= 1 and not (n == 1 and m == 1):
                 rp = await session.run(
-                    "MATCH (p:Person {id: $pid}) RETURN p.gender AS g",
+                    "MATCH (p:Person {id: $pid}) RETURN p.sex AS g",
                     pid=parent_via,
                 )
                 prow = await rp.single()
@@ -1041,32 +1071,87 @@ async def relationship_to_viewer(person_id: str, request: Request, viewer_id: st
                     side = "your father's side"
             return {"label": label, "side": side}
 
-        # In-law: subject married to one of viewer's blood relatives
-        rl = await session.run(
+        # By marriage (Stephen, 2026-11-29: a grandmother should see "your
+        # son-in-law", "your stepdaughter"). First: the subject is married to
+        # one of the viewer's blood relatives.
+        async def blood(a: str, b: str):
+            """(n, m) — hops from A and from B up to their closest shared
+            ancestor — or None if they aren't blood relatives."""
+            rows = await (await session.run(
+                """
+                MATCH pa = (:Person {id: $a})<-[:PARENT_OF*0..8]-(x:Person)
+                MATCH pb = (:Person {id: $b})<-[:PARENT_OF*0..8]-(x)
+                RETURN min(length(pa) + length(pb)) AS t, length(pa) AS n, length(pb) AS m
+                ORDER BY t LIMIT 1
+                """, a=a, b=b)).data()
+            return (rows[0]["n"], rows[0]["m"]) if rows else None
+
+        def by_sex(g, female, male, neutral):
+            return female if g == "female" else male if g == "male" else neutral
+
+        spouses_of_subject = await (await session.run(
             """
-            MATCH (s:Person {id: $sid})-[:MARRIED_TO]-(rel:Person)
-            RETURN rel.id AS id, rel.gender AS gender
-            """,
-            sid=person_id,
-        )
-        for row in await rl.data():
-            rel_id = row["id"]
-            if rel_id in v_anc:
-                vn, parent_via = v_anc[rel_id]
-                rel_label = _format_relationship(vn, 0, row["gender"])
-                spouse_word = ("wife" if subj_gender == "female"
-                               else "husband" if subj_gender == "male"
-                               else "spouse")
-                label = f"{rel_label}'s {spouse_word}"
-                side = None
-                if parent_via:
-                    rp = await session.run(
-                        "MATCH (p:Person {id: $pid}) RETURN p.gender AS g", pid=parent_via,
-                    )
-                    prow = await rp.single()
-                    if prow and prow["g"] == "female": side = "your mother's side"
-                    elif prow and prow["g"] == "male": side = "your father's side"
-                return {"label": label, "side": side}
+            MATCH (:Person {id: $sid})-[m:MARRIED_TO]-(r:Person)
+            WHERE NOT coalesce(m.ended, false)
+            RETURN DISTINCT r.id AS id, r.sex AS sex
+            """, sid=person_id)).data()
+        for row in spouses_of_subject:
+            hops = await blood(viewer_id, row["id"])
+            if not hops:
+                continue
+            g = subj_sex
+            named = {
+                (0, 1): by_sex(g, "daughter-in-law", "son-in-law", "child-in-law"),
+                (0, 2): by_sex(g, "granddaughter-in-law", "grandson-in-law", "grandchild-in-law"),
+                (1, 0): by_sex(g, "stepmother", "stepfather", "step-parent"),
+                (1, 1): by_sex(g, "sister-in-law", "brother-in-law", "sibling-in-law"),
+            }.get(hops)
+            if named:
+                return {"label": f"your {named}", "side": None}
+            rel_label = _format_relationship(hops[0], hops[1], row["sex"])
+            return {"label": f"{rel_label}'s {by_sex(g, 'wife', 'husband', 'spouse')}", "side": None}
+
+        # Then: the subject is a blood relative of the viewer's spouse.
+        viewer_spouses = await (await session.run(
+            """
+            MATCH (:Person {id: $vid})-[m:MARRIED_TO]-(sp:Person)
+            WHERE NOT coalesce(m.ended, false)
+            RETURN DISTINCT sp.id AS id, sp.sex AS sex
+            """, vid=viewer_id)).data()
+        for sp in viewer_spouses:
+            hops = await blood(sp["id"], person_id)
+            if not hops:
+                continue
+            g = subj_sex
+            named = {
+                (0, 1): by_sex(g, "stepdaughter", "stepson", "stepchild"),
+                (0, 2): by_sex(g, "step-granddaughter", "step-grandson", "step-grandchild"),
+                (1, 0): by_sex(g, "mother-in-law", "father-in-law", "parent-in-law"),
+                (1, 1): by_sex(g, "sister-in-law", "brother-in-law", "sibling-in-law"),
+            }.get(hops)
+            if named:
+                return {"label": f"your {named}", "side": None}
+            rel_label = _format_relationship(hops[0], hops[1], g).removeprefix("your ")
+            spouse_word = by_sex(sp["sex"], "wife", "husband", "spouse")
+            return {"label": f"your {spouse_word}'s {rel_label}", "side": None}
+
+        # Last: the subject is married to a blood relative of the viewer's
+        # spouse — "your stepdaughter's husband".
+        for sp in viewer_spouses:
+            for row in spouses_of_subject:
+                hops = await blood(sp["id"], row["id"])
+                if not hops:
+                    continue
+                rel_sex = row["sex"]
+                rel = {
+                    (0, 1): by_sex(rel_sex, "stepdaughter", "stepson", "stepchild"),
+                    (0, 2): by_sex(rel_sex, "step-granddaughter", "step-grandson", "step-grandchild"),
+                    (1, 1): by_sex(rel_sex, "sister-in-law", "brother-in-law", "sibling-in-law"),
+                }.get(hops)
+                if not rel:
+                    spouse_word = by_sex(sp["sex"], "wife", "husband", "spouse")
+                    rel = f"{spouse_word}'s " + _format_relationship(hops[0], hops[1], rel_sex).removeprefix("your ")
+                return {"label": f"your {rel}'s {by_sex(subj_sex, 'wife', 'husband', 'spouse')}", "side": None}
 
         return {"label": None, "side": None}
 

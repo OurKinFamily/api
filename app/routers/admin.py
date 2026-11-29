@@ -335,7 +335,7 @@ async def archive_overview(
     # Order here matches the unpacking below. Keep them aligned.
     (
         media_total, media_by_label, media_bytes, media_with_ts, media_by_decade,
-        people_total, people_with_gedcom, people_with_gender,
+        people_total, people_with_gedcom, people_with_sex,
         people_with_birth, people_with_avatar, people_deceased, people_with_gallery,
         edges_appears_in, edges_favorited, edges_married_to,
         edges_parent_of, edges_knows, edges_life_stage,
@@ -363,7 +363,7 @@ async def archive_overview(
 
         one("MATCH (p:Person) RETURN count(p)"),
         one("MATCH (p:Person) WHERE p.gedcom_id IS NOT NULL RETURN count(p)"),
-        one("MATCH (p:Person) WHERE p.gender IS NOT NULL RETURN count(p)"),
+        one("MATCH (p:Person) WHERE p.sex IS NOT NULL RETURN count(p)"),
         one("MATCH (p:Person) WHERE p.birth_date IS NOT NULL RETURN count(p)"),
         one("MATCH (p:Person) WHERE p.avatar IS NOT NULL RETURN count(p)"),
         one("MATCH (p:Person) WHERE p.is_living = false RETURN count(p)"),
@@ -531,7 +531,7 @@ async def archive_overview(
         "people": {
             "total":            people_total,
             "with_gedcom_id":   people_with_gedcom,
-            "with_gender":      people_with_gender,
+            "with_sex":      people_with_sex,
             "with_birth_date":  people_with_birth,
             "with_avatar":      people_with_avatar,
             "with_gallery":     people_with_gallery,
@@ -1504,7 +1504,7 @@ async def archive_overview_for_person(person_id: str):
             MATCH (p:Person {id: $pid})
             RETURN p.id AS id, p.name AS name, p.known_as AS known_as,
                    p.avatar AS avatar, p.birth_date AS birth_date,
-                   p.gender AS gender, p.is_living AS is_living
+                   p.sex AS sex, p.is_living AS is_living
             """,
             pid=person_id,
         )).single()
@@ -1516,7 +1516,7 @@ async def archive_overview_for_person(person_id: str):
             "known_as":   subj_row["known_as"],
             "avatar":     subj_row["avatar"],
             "birth_date": subj_row["birth_date"],
-            "gender":     subj_row["gender"],
+            "sex":     subj_row["sex"],
             "is_living":  subj_row["is_living"],
         }
 

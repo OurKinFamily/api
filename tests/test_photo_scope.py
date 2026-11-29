@@ -103,3 +103,71 @@ async def test_their_own_photo_gets_past_the_scope(susan):
 async def test_a_person_outside_their_scope_does_not_exist(susan):
     r = await _get("/people/p-stranger/relatives")
     assert r.status_code == 404 and r.json()["detail"] == "Person not found"
+
+
+def test_people_outside_their_scope_are_named_but_not_linked():
+    rows = [{"id": "p-susan", "name": "Susan"}, {"id": "p-friend", "name": "A friend"}, {"name": "unnamed"}]
+    scope.mark_linkable(_Req(_user()), rows)
+    assert [r.get("linkable") for r in rows] == [True, False, None]
+    owner_rows = [{"id": "p-friend"}]
+    assert scope.mark_linkable(_Req(_user(owner=True)), owner_rows)[0]["linkable"] is True
+
+
+def test_lists_keep_only_people_in_scope_in_their_order():
+    from app.routers.people import _in_scope
+    rows = [{"id": "p-grandpa"}, {"id": "p-susan"}, {"id": "p-friend"}]
+    req = _Req({**_user(), "scope_people": ["p-susan", "p-grandpa"]})
+    assert _in_scope(req, rows, key=lambda r: r["id"]) == [{"id": "p-grandpa"}, {"id": "p-susan"}]
+    assert _in_scope(_Req(_user(owner=True)), rows, key=lambda r: r["id"]) == rows
+
+
+@pytest.mark.parametrize("family,expect", [
+    ("all", ["p-susan", "p-mom", "p-cousin", "p-inlaw"]),
+    ("immediate", ["p-susan", "p-mom"]),
+    ("extended", ["p-susan", "p-mom", "p-cousin"]),
+    ("marriage", ["p-susan", "p-mom", "p-cousin", "p-inlaw"]),
+])
+async def test_the_family_page_narrows_to_part_of_their_family(monkeypatch, family, expect):
+    import app.routers.people as people
+
+    async def tiers(pid):
+        return {"immediate": {"p-susan", "p-mom"}, "extended": {"p-susan", "p-mom", "p-cousin"},
+                "marriage1": {"p-susan", "p-mom", "p-cousin"},
+                "marriage": {"p-susan", "p-mom", "p-cousin", "p-inlaw"}}
+    monkeypatch.setattr(scope, "family_tiers", tiers)
+
+    class _Res:
+        async def data(self):
+            return [{"id": i} for i in ["p-susan", "p-mom", "p-cousin", "p-inlaw"]]
+
+    class _S:
+        async def run(self, *a, **k): return _Res()
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+    monkeypatch.setattr(people, "get_session", lambda: _S())
+    req = _Req({**_user(grants={"everything"})})
+    rows = await people.people_year_density(req, min_photos=30, family=family)
+    assert [r["id"] for r in rows] == expect
+
+
+async def test_a_scrapbook_whose_owner_is_outside_their_scope_does_not_exist(susan):
+    r = await _get("/people/p-stranger/collections")
+    assert r.status_code == 404
+
+
+def test_a_video_poster_names_its_video():
+    assert scope._archive_path("archive/1962/07/a.mp4.poster.jpg") == "archive/1962/07/a.mp4"
+    assert scope._archive_path("1962/07/a.mp4.poster.jpg") == "archive/1962/07/a.mp4"
+
+
+async def test_the_map_narrows_to_part_of_their_family(monkeypatch):
+    async def tiers(pid):
+        return {"immediate": {"p-susan", "p-mom"}, "extended": {"p-susan", "p-mom", "p-cousin"},
+                "marriage1": set(), "marriage": set()}
+    monkeypatch.setattr(scope, "family_tiers", tiers)
+    limited = _Req({**_user(), "scope_people": ["p-susan", "p-cousin"]})
+    assert await scope.people_for(limited, "all") == ["p-susan", "p-cousin"]
+    assert await scope.people_for(limited, "immediate") == ["p-susan"]          # scope still wins
+    owner = _Req(_user(owner=True))
+    assert await scope.people_for(owner, "all") is None
+    assert await scope.people_for(owner, "extended") == ["p-cousin", "p-mom", "p-susan"]
