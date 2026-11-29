@@ -157,3 +157,69 @@ async def test_with_photo_info_it_all_comes_back_but_the_raw_sidecar(detail, mon
 async def test_without_photo_info_the_camera_list_is_refused(monkeypatch):
     _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
     assert (await _get("/gallery/cameras")).status_code == 403
+
+
+# ── CAN_VIEW_EXACT_LOCATIONS ───────────────────────────────────────────────
+# The town, not the house: coordinates and anything as precise leave the
+# detail payload, and map pins are blurred to about a kilometre.
+
+from contextlib import asynccontextmanager
+
+import app.routers.people as people_mod
+import app.routers.places as places_mod
+from app.deps import coarse
+
+DETAIL["location"] = {
+    "latitude": 42.816331, "longitude": -71.064021, "altitude_m": 54, "accuracy": 5,
+    "postal_code": "03865", "landmark": "Corliss Hill", "landmarks": [{"name": "Kenoza Lake"}],
+    "city": "Plaistow", "state": "NH", "county": "Rockingham", "timezone": "America/New_York",
+}
+
+
+def _graph_returning(monkeypatch, module, rows):
+    class Result:
+        async def data(self): return rows
+
+    class Session:
+        async def run(self, *a, **k): return Result()
+
+    @asynccontextmanager
+    async def fake():
+        yield Session()
+    monkeypatch.setattr(module, "get_session", fake)
+
+
+ROWS = [{"lat": 42.816331, "lng": -71.064021, "path": "archive/2026/11/a.jpg"}]
+
+
+def test_coarse_is_about_a_kilometre():
+    assert coarse(42.816331) == 42.82 and coarse(-71.064021) == -71.06 and coarse(None) is None
+
+
+async def test_without_exact_locations_the_detail_keeps_only_the_town(detail, monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    loc = (await _get("/gallery/detail?path=archive/2020/01/a.jpg")).json()["location"]
+    assert loc == {"city": "Plaistow", "state": "NH", "county": "Rockingham",
+                   "timezone": "America/New_York"}
+
+
+async def test_with_exact_locations_the_detail_keeps_the_spot(detail, monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_EXACT_LOCATIONS": "all"})
+    loc = (await _get("/gallery/detail?path=archive/2020/01/a.jpg")).json()["location"]
+    assert loc["latitude"] == 42.816331 and loc["landmarks"] == [{"name": "Kenoza Lake"}]
+
+
+@pytest.mark.parametrize("module,path", [
+    (places_mod, "/places/points"), (people_mod, "/people/p1/travel/points"),
+])
+async def test_map_pins_are_blurred_without_exact_locations(monkeypatch, module, path):
+    _graph_returning(monkeypatch, module, ROWS)
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    assert (await _get(path)).json()["points"] == [[42.82, -71.06, "archive/2026/11/a.jpg"]]
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_EXACT_LOCATIONS": "all"})
+    assert (await _get(path)).json()["points"] == [[42.816331, -71.064021, "archive/2026/11/a.jpg"]]
+
+
+async def test_the_familys_named_places_need_exact_locations(monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    assert (await _get("/gallery/place-shortcuts")).status_code == 403

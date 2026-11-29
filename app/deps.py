@@ -51,6 +51,13 @@ def can(request: Request, key: str) -> bool:
     return key in (user.get("entitlements") or {})
 
 
+def coarse(value: float | None) -> float | None:
+    """A coordinate blurred to about a kilometre (two decimal places) — enough
+    to put a pin in the right town, not on the right house. What someone
+    without CAN_VIEW_EXACT_LOCATIONS gets in place of the real thing."""
+    return None if value is None else round(value, 2)
+
+
 def require(key: str):
     """Route guard: 403 unless can(request, key). Use in `dependencies=[...]`."""
     def check(request: Request) -> None:

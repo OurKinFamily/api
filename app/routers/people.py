@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 from app.config import with_v
 from app.db.neo4j import get_session
-from app.deps import can
+from app.deps import can, coarse
 from app.log import logger
 from app.models.person import Person, PersonCreate, RelationshipAdd
 
@@ -1405,7 +1405,7 @@ async def remove_connection(person_id: str, other_id: str, request: Request):
 
 
 @router.get("/{person_id}/travel/points")
-async def get_person_travel_points(person_id: str):
+async def get_person_travel_points(person_id: str, request: Request):
     async with get_session() as session:
         result = await session.run(
             """
@@ -1416,7 +1416,10 @@ async def get_person_travel_points(person_id: str):
             id=person_id,
         )
         records = await result.data()
-    points = [[r["lat"], r["lng"], r["path"]] for r in records]
+    if can(request, "CAN_VIEW_EXACT_LOCATIONS"):
+        points = [[r["lat"], r["lng"], r["path"]] for r in records]
+    else:   # the right town, not the right house
+        points = [[coarse(r["lat"]), coarse(r["lng"]), r["path"]] for r in records]
     return {"points": points}
 
 

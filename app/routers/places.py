@@ -1,11 +1,13 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+
+from app.deps import can, coarse
 from app.db.neo4j import get_session
 
 router = APIRouter(prefix="/places", tags=["places"])
 
 
 @router.get("/points")
-async def get_points():
+async def get_points(request: Request):
     """Return all photos with GPS as compact [lat, lng, path] tuples."""
     async with get_session() as session:
         result = await session.run(
@@ -17,5 +19,8 @@ async def get_points():
         )
         records = await result.data()
 
-    points = [[r["lat"], r["lng"], r["path"]] for r in records]
+    if can(request, "CAN_VIEW_EXACT_LOCATIONS"):
+        points = [[r["lat"], r["lng"], r["path"]] for r in records]
+    else:   # the right town, not the right house
+        points = [[coarse(r["lat"]), coarse(r["lng"]), r["path"]] for r in records]
     return {"points": points}

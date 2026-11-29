@@ -698,7 +698,9 @@ async def bulk_redate(request: Request, body: BulkRedateBody):
     return {"updated": len(ok), "requested": len(body.paths), "results": results}
 
 
-@router.get("/place-shortcuts")
+# The family's named places (homes among them), with exact coordinates — for
+# the location editor. Will move to CAN_EDIT_LOCATIONS with the editing group.
+@router.get("/place-shortcuts", dependencies=[require("CAN_VIEW_EXACT_LOCATIONS")])
 async def place_shortcuts():
     """Known place → coords from the mmp config (Stephen's quick-picks). Empty
     when the config isn't present (e.g. deployed container)."""
@@ -1292,6 +1294,20 @@ async def list_cameras():
 # the face boxes are drawn against them — but format, megapixels and the rest
 # of the file's particulars go.
 PHOTO_INFO_KEYS = ("camera", "settings", "processing", "readiness", "file", "filename")
+# What CAN_VIEW_EXACT_LOCATIONS covers: the coordinates and anything precise
+# enough to stand in for them — altitude, accuracy, postcode, and the nearby
+# named hills and streams, which pin a spot nearly as well as a coordinate.
+# The town, county, state and timezone stay.
+EXACT_LOCATION_KEYS = ("latitude", "longitude", "altitude_m", "accuracy", "postal_code",
+                       "landmark", "landmark_category", "landmark_distance_m", "landmarks")
+
+
+def _town_only(out: dict) -> dict:
+    if isinstance(out.get("location"), dict):
+        out["location"] = {k: v for k, v in out["location"].items() if k not in EXACT_LOCATION_KEYS}
+    return out
+
+
 PHOTO_INFO_MEDIA_KEYS = ("format", "megapixels", "orientation",
                          "dominantColor", "meanColor", "salientColor")
 
@@ -1310,6 +1326,8 @@ async def media_detail(request: Request, path: str = Query(...)):
     # The raw sidecar used to ride along whole — GPS, camera, everything —
     # and nothing in the app reads it. Gone for everyone.
     out.pop("sidecar", None)
+    if not can(request, "CAN_VIEW_EXACT_LOCATIONS"):
+        _town_only(out)
     return out if can(request, "CAN_VIEW_PHOTO_INFO") else _without_photo_info(out)
 
 
