@@ -137,6 +137,9 @@ AUDIT_WORDS = {
     "invite_accepted": "accepted the invitation", "password_reset": "changed the password with a reset link",
     "reset_link_sent": "sent a password reset link", "signed_out_everywhere": "signed out every device",
     "disabled": "disabled the account", "enabled": "re-enabled the account",
+    "add_role": "added a role", "remove_role": "removed a role",
+    "override": "changed a permission", "override_cleared": "put a permission back to the role's",
+    "add_filter": "added a visibility rule", "remove_filter": "removed a visibility rule",
 }
 
 

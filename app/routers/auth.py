@@ -115,12 +115,24 @@ async def logout(request: Request):
 
 @router.get("/me")
 async def me(request: Request):
-    """The signed-in account, or 401. (Entitlements join this once they're enforced.)"""
+    """The signed-in account and what it may do, or 401.
+
+    `entitlements` is { KEY: scope | null } — everything their roles grant plus
+    their own exceptions (app.auth.permissions). The app decides which pages
+    to show from it; the api will check the same thing on every request.
+    """
+    from app.auth.permissions import effective_entitlements
     user = current_user(request)
     if not user:
         raise HTTPException(401, "Not signed in")
+
+    def work():
+        with tx() as cur:
+            return effective_entitlements(cur, user)
+    ents = await run_in_threadpool(work)
     return {"id": str(user["id"]), "email": user["email"], "person_id": user["person_id"],
-            "person_name": await _person_name(user["person_id"]), "is_owner": user["is_owner"]}
+            "person_name": await _person_name(user["person_id"]), "is_owner": user["is_owner"],
+            "entitlements": ents}
 
 
 # ── Invitations ─────────────────────────────────────────────────────────────
