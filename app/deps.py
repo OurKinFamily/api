@@ -14,10 +14,17 @@ GALLERY_EMAILS = ADMIN_EMAILS | frozenset({
 
 
 def current_email(request: Request) -> str | None:
-    return (
-        request.headers.get(CF_EMAIL_HEADER)
-        or os.environ.get("DEV_USER_EMAIL", "stephenyoung7267@gmail.com")
-    )
+    """Who is asking: the Cloudflare Access header, else DEV_USER_EMAIL, else nobody.
+
+    The only place in the api that answers this — every router and the request
+    log ask here. There is deliberately NO built-in default. There used to be
+    one (the owner's address), copied into five files, which meant a request
+    with no header was treated as the owner, admin and all. Harmless while
+    Cloudflare Access sits in front of every deployed request; a wide-open door
+    the day it doesn't. DEV_USER_EMAIL is set only in a local dev shell, never
+    in a deployed environment, so a header-less request there is anonymous.
+    """
+    return request.headers.get(CF_EMAIL_HEADER) or os.environ.get("DEV_USER_EMAIL") or None
 
 
 def is_admin_email(email: str | None) -> bool:

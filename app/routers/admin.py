@@ -9,6 +9,7 @@ from app.config import settings, with_v
 from app.db.neo4j import get_session
 from app.log import logger
 from app.services import mosaic as mosaic_svc
+from app.deps import current_email
 
 
 WEEKDAY_INT = {"Mon": 1, "Tue": 2, "Wed": 3, "Thu": 4, "Fri": 5, "Sat": 6, "Sun": 7}
@@ -221,17 +222,8 @@ def _prepend_where(query: str, extra_where: str) -> str:
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
-# Cloudflare Access injects this header on every authenticated request when the
-# app sits behind a Zero-Trust Access policy. In local dev (no Cloudflare in
-# front), the middleware falls back to env DEV_USER_EMAIL.
-CF_EMAIL_HEADER = "cf-access-authenticated-user-email"
-
-
-def _current_email(request: Request) -> str | None:
-    return (
-        request.headers.get(CF_EMAIL_HEADER)
-        or os.environ.get("DEV_USER_EMAIL", "stephenyoung7267@gmail.com")
-    )
+# Who is asking comes from one place: app.deps.current_email.
+_current_email = current_email
 
 REPORT_PATH = Path(os.environ.get("REPORT_JSON", "/photos/__data/status/report.json"))
 
