@@ -19,7 +19,7 @@ from starlette.background import BackgroundTask
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, field_validator
 from app.config import settings, with_v
-from app.deps import require
+from app.deps import can, require
 from app.db.neo4j import get_session
 from app.log import logger
 from app.services import upload as upload_svc
@@ -189,6 +189,8 @@ async def list_media(
     request:        Request       = None,
 ):
     favorited_by = await _favoriting_person(request) if favorites else None
+    if not can(request, "CAN_VIEW_PHOTO_INFO"):
+        camera_model = None     # filtering by camera would tell you the camera
     match, where, filter_params = build_media_filters(
         favorited_by=favorited_by,
         min_confidence=min_confidence, confidence=confidence,
@@ -255,6 +257,9 @@ async def list_media(
             "state":          p.get("location_state"),
         })
 
+    if not can(request, "CAN_VIEW_PHOTO_INFO"):
+        for ph in photos:
+            ph.pop("filename", None)
     return {
         "media":    photos,
         "total":    total,
@@ -296,6 +301,8 @@ async def media_counts(
         raise HTTPException(400, "bucket must be 'month' or 'day'")
     width = 7 if bucket == "month" else 10
 
+    if not can(request, "CAN_VIEW_PHOTO_INFO"):
+        camera_model = None     # mirrors /gallery, so the counts agree
     match, where, params = build_media_filters(
         favorited_by=await _favoriting_person(request) if favorites else None,
         min_confidence=min_confidence, confidence=confidence,
@@ -1263,7 +1270,7 @@ async def list_years(min_confidence: str = Query(default="all"),
     return [{"year": int(r["year"]), "count": r["count"]} for r in rows if r["year"].isdigit()]
 
 
-@router.get("/cameras")
+@router.get("/cameras", dependencies=[require("CAN_VIEW_PHOTO_INFO")])
 async def list_cameras():
     """Distinct camera models with counts — populates the gallery filter
     dropdown. Documents / face-crops excluded (consistent with the grid)."""
@@ -1280,8 +1287,33 @@ async def list_cameras():
     return [{"make": r["make"], "model": r["model"], "count": r["count"]} for r in rows]
 
 
+# What CAN_VIEW_PHOTO_INFO covers in the detail payload: the camera and its
+# settings, the file itself, and the processing notes. Width and height stay —
+# the face boxes are drawn against them — but format, megapixels and the rest
+# of the file's particulars go.
+PHOTO_INFO_KEYS = ("camera", "settings", "processing", "readiness", "file", "filename")
+PHOTO_INFO_MEDIA_KEYS = ("format", "megapixels", "orientation",
+                         "dominantColor", "meanColor", "salientColor")
+
+
+def _without_photo_info(out: dict) -> dict:
+    for k in PHOTO_INFO_KEYS:
+        out.pop(k, None)
+    if isinstance(out.get("media"), dict):
+        out["media"] = {k: v for k, v in out["media"].items() if k not in PHOTO_INFO_MEDIA_KEYS}
+    return out
+
+
 @router.get("/detail")
-async def media_detail(path: str = Query(...)):
+async def media_detail(request: Request, path: str = Query(...)):
+    out = await _media_detail(path)
+    # The raw sidecar used to ride along whole — GPS, camera, everything —
+    # and nothing in the app reads it. Gone for everyone.
+    out.pop("sidecar", None)
+    return out if can(request, "CAN_VIEW_PHOTO_INFO") else _without_photo_info(out)
+
+
+async def _media_detail(path: str) -> dict:
     full_path = settings.photos_root / path
     if not full_path.exists():
         raise HTTPException(status_code=404, detail="Media not found")

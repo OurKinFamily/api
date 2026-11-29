@@ -113,3 +113,47 @@ async def test_with_videos_the_clip_gets_through(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "photos_root", tmp_path)
     _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_PLAY_VIDEOS": "all"})
     assert (await _get("/media/archive/2020/01/clip.mov")).status_code == 404
+
+
+# ── CAN_VIEW_PHOTO_INFO ────────────────────────────────────────────────────
+# Camera, settings, the file's particulars and processing notes come out of
+# the detail payload; width and height stay because face boxes need them.
+
+import app.routers.gallery as gallery_mod
+
+DETAIL = {
+    "path": "archive/2020/01/a.jpg", "filename": "a.jpg", "description": "Lake day",
+    "sidecar": {"location": {"primary": {"latitude": 1.0}}},
+    "camera": {"make": "Apple"}, "settings": {"iso": 50}, "processing": {"processor": "x"},
+    "readiness": {"score": 3}, "file": {"size": 10},
+    "media": {"width": 4, "height": 3, "format": "jpeg", "megapixels": 12, "dominantColor": "#fff"},
+}
+
+
+@pytest.fixture
+def detail(monkeypatch):
+    async def fake(path):
+        import copy
+        return copy.deepcopy(DETAIL)
+    monkeypatch.setattr(gallery_mod, "_media_detail", fake)
+
+
+async def test_without_photo_info_the_detail_is_trimmed(detail, monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    d = (await _get("/gallery/detail?path=archive/2020/01/a.jpg")).json()
+    for k in ("camera", "settings", "processing", "readiness", "file", "filename", "sidecar"):
+        assert k not in d, k
+    assert d["media"] == {"width": 4, "height": 3}
+    assert d["description"] == "Lake day"
+
+
+async def test_with_photo_info_it_all_comes_back_but_the_raw_sidecar(detail, monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_VIEW_PHOTO_INFO": "all"})
+    d = (await _get("/gallery/detail?path=archive/2020/01/a.jpg")).json()
+    assert d["camera"] == {"make": "Apple"} and d["media"]["format"] == "jpeg"
+    assert "sidecar" not in d      # nothing reads it; it carried GPS for anyone
+
+
+async def test_without_photo_info_the_camera_list_is_refused(monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    assert (await _get("/gallery/cameras")).status_code == 403
