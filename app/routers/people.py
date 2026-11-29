@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 from app.config import with_v
 from app.db.neo4j import get_session
+from app.deps import can
 from app.log import logger
 from app.models.person import Person, PersonCreate, RelationshipAdd
 
@@ -1272,7 +1273,11 @@ async def unlock_life_stage(person_id: str, bucket: str, request: Request):
 
 
 @router.get("/{person_id}/photos")
-async def get_photos(person_id: str, limit: int = 100, offset: int = 0):
+async def get_photos(person_id: str, request: Request, limit: int = 100, offset: int = 0):
+    # Without CAN_VIEW_PHOTOS the person page still opens — just with no
+    # photographs, rather than a hero full of images that would each 403.
+    if not can(request, "CAN_VIEW_PHOTOS"):
+        return {"total": 0, "paths": []}
     async with get_session() as session:
         count_result = await session.run(
             "MATCH (p:Person {id: $id})-[:APPEARS_IN]->(photo:Media) RETURN count(DISTINCT photo) AS n",

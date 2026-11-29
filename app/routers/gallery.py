@@ -19,11 +19,12 @@ from starlette.background import BackgroundTask
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, field_validator
 from app.config import settings, with_v
+from app.deps import require
 from app.db.neo4j import get_session
 from app.log import logger
 from app.services import upload as upload_svc
 
-router = APIRouter(prefix="/gallery", tags=["gallery"])
+router = APIRouter(prefix="/gallery", tags=["gallery"], dependencies=[require("CAN_VIEW_PHOTOS")])
 
 # Local alias so the diff-against-old `log.warning(...)` calls below stay
 # minimal; new code should `from app.log import logger` directly and use

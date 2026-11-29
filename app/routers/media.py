@@ -7,6 +7,20 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 
 from app.config import settings
+from app.deps import can
+
+# Trees under photos_root that are NOT the photo archive: scrapbook pages,
+# face crops, person avatars, place images, voice recordings. Each will answer
+# to its own flag; everything else (archive/, originals/, and thumb/medium
+# paths, which arrive with "archive/" stripped) is a photo. Listing the
+# exceptions rather than the photo trees means a new tree is locked by default.
+NOT_PHOTOS = frozenset({"heritage", "__faces", "__people", "__places", "voices"})
+
+
+def _guard_photo(path: str, request: Request) -> None:
+    """403 if PATH is an archive photo and the asker may not see photos."""
+    if path.split("/", 1)[0] not in NOT_PHOTOS and not can(request, "CAN_VIEW_PHOTOS"):
+        raise HTTPException(status_code=403, detail="Not allowed")
 
 router = APIRouter(prefix="/media", tags=["media"])
 
@@ -96,6 +110,7 @@ def _srt_to_vtt(srt: str) -> str:
 
 @router.get("/thumb/{path:path}")
 async def serve_thumb(path: str, request: Request):
+    _guard_photo(path, request)
     # Photo paths in DB are "archive/YYYY/MM/..." but thumbs omit the "archive/" prefix
     thumb_path = path.removeprefix("archive/")
     thumb = (THUMBS_ROOT / (thumb_path + ".webp")).resolve()
@@ -149,7 +164,8 @@ async def serve_thumb(path: str, request: Request):
 
 
 @router.get("/vtt/{path:path}")
-async def serve_vtt(path: str):
+async def serve_vtt(path: str, request: Request):
+    _guard_photo(path, request)
     # path is the video path; the .srt sits next to it (video stem + .srt)
     video = (settings.photos_root / path).resolve()
     try:
@@ -166,6 +182,7 @@ async def serve_vtt(path: str):
 @router.get("/medium/{path:path}")
 async def serve_medium(path: str, request: Request):
     """Medium-res webp (longest edge MEDIUM_MAX). Generated on first request, cached on disk."""
+    _guard_photo(path, request)
     src_rel = path.removeprefix("archive/")
     cached = (MEDIUM_ROOT / (src_rel + ".webp")).resolve()
     try:
@@ -211,6 +228,7 @@ async def serve_medium(path: str, request: Request):
 
 @router.get("/{path:path}")
 async def serve_media(path: str, request: Request):
+    _guard_photo(path, request)
     full_path = settings.photos_root / path
     if not full_path.exists() or not full_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")

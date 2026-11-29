@@ -1,6 +1,6 @@
 """Shared FastAPI dependencies."""
 import os
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
 CF_EMAIL_HEADER = "cf-access-authenticated-user-email"
 ADMIN_EMAILS = frozenset({"stephenyoung7267@gmail.com"})
@@ -34,6 +34,29 @@ def current_email(request: Request) -> str | None:
     if user:
         return user["email"]
     return request.headers.get(CF_EMAIL_HEADER) or os.environ.get("DEV_USER_EMAIL") or None
+
+
+def can(request: Request, key: str) -> bool:
+    """May whoever is asking do KEY? The one question every check asks.
+
+    Signed in: only if their entitlements hold KEY (default deny — a flag
+    nobody ticked is a flag nobody has). Not signed in: the old world —
+    Cloudflare Access in front, or a local dev shell — where every read was
+    open to whoever got through, and still is until Access is switched off at
+    release. Code asks for a flag, never a role.
+    """
+    user = current_user(request)
+    if user is None:
+        return True
+    return key in (user.get("entitlements") or {})
+
+
+def require(key: str):
+    """Route guard: 403 unless can(request, key). Use in `dependencies=[...]`."""
+    def check(request: Request) -> None:
+        if not can(request, key):
+            raise HTTPException(403, "Not allowed")
+    return Depends(check)
 
 
 def is_owner_request(request: Request) -> bool:
