@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional
+from typing import Literal, Optional
 
 
 class PersonCreate(BaseModel):
@@ -7,12 +7,20 @@ class PersonCreate(BaseModel):
     known_as: Optional[str] = None
     birth_date: Optional[str] = None
     birth_date_precision: Optional[str] = None
+    # The Add family member dialog (app, 2026-11-30) asks these up front.
+    sex: Optional[Literal["female", "male"]] = None
+    is_living: bool = True
+    death_date: Optional[str] = None
 
 
 class RelationshipAdd(BaseModel):
     rel_type: str  # spouse | child | parent | sibling
     target_id: str
     parent_ids: list[str] = []
+    # Spouse only: a marriage that ended, and why. Stored on both MARRIED_TO
+    # edges the same way the existing ones are (ended / ended_reason).
+    ended: Optional[bool] = None
+    ended_reason: Optional[Literal["divorce", "death"]] = None
 
 
 class Person(BaseModel):

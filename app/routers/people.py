@@ -250,7 +250,7 @@ async def create_person(data: PersonCreate, request: Request):
             CREATE (p:Person {
               id: $id, name: $name, known_as: $known_as,
               birth_date: $birth_date, birth_date_precision: $birth_date_precision,
-              is_living: true
+              is_living: $is_living, sex: $sex, death_date: $death_date
             })
             RETURN p
             """,
@@ -259,6 +259,9 @@ async def create_person(data: PersonCreate, request: Request):
             known_as=data.known_as,
             birth_date=data.birth_date,
             birth_date_precision=data.birth_date_precision,
+            is_living=data.is_living,
+            sex=data.sex,
+            death_date=data.death_date,
         )
         record = await result.single()
         logger.bind(
@@ -511,10 +514,13 @@ async def add_relationship(person_id: str, body: RelationshipAdd, request: Reque
             await session.run(
                 """
                 MATCH (a:Person {id: $a}), (b:Person {id: $b})
-                MERGE (a)-[:MARRIED_TO]->(b)
-                MERGE (b)-[:MARRIED_TO]->(a)
+                MERGE (a)-[m1:MARRIED_TO]->(b)
+                MERGE (b)-[m2:MARRIED_TO]->(a)
+                FOREACH (m IN CASE WHEN $ended IS NULL THEN [] ELSE [m1, m2] END |
+                  SET m.ended = $ended, m.ended_reason = $reason)
                 """,
-                a=person_id, b=body.target_id
+                a=person_id, b=body.target_id,
+                ended=body.ended, reason=body.ended_reason if body.ended else None,
             )
 
         elif body.rel_type == "child":
