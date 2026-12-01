@@ -140,13 +140,17 @@ across frames, writes the same `.faces.json` + `__faces/crops/` format as images
 GPU (cu128 / RTX 5060 Ti) currently errors → falls back to CPU automatically (~9s/video).
 Detected faces are NOT auto-matched to the `APPEARS_IN` people — that's manual assignment.
 
-## Staging DB Access (dev)
+## DB Access (dev)
 
-The data-rich DB is **ourkin staging** (`ourkin-graph-staging`):
-- Bolt: `bolt://localhost:7688`  ·  Browser: `http://localhost:7475`
-- Creds: `neo4j` / `${NEO4J_PASSWORD}`
-- Local `api/.env` already points `NEO4J_URI` here.
-Prod (`ourkin-graph`, volume `deploy_neo4j_data`) has no host port — query via `docker exec`.
+There is one graph and one users DB, prod's, shared by www, staging and the
+local dev api (since 2026-11-29 — root `CLAUDE.md` → "Database topology"):
+- Graph `ourkin-graph`: bolt `bolt://localhost:7688` · browser `http://localhost:7475` (localhost only)
+- Users DB: `ourkin_users_prod` on `ourkin-workers-db`
+- Creds: `neo4j` / `${NEO4J_PASSWORD}`; `api/.env` points at both.
+
+**Local dev edits the live archive.** Test destructive code against a
+throwaway copy (load a `workshop/backups/nightly/graph-*.dump` into a scratch
+container), never against 7688.
 
 ## Logging — required when adding endpoints
 

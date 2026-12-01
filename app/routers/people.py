@@ -1,5 +1,4 @@
 from typing import Literal
-import math
 import re
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -894,39 +893,34 @@ def _format_age(age_years: float) -> str:
     return f"age {int(age_years)}"
 
 
-# How many frames the strip aims for. The old ladder was a fixed set of named
-# brackets (baby / toddler / kid / ...), which meant an 8-year-old could only
-# ever fill three of them — Margaret had 15,180 photos rendered as 3 tiles.
-# Stride is derived instead, so the strip stays about this long at any age.
-_TARGET_TILES = 12
+# One frame per year of the photographed span (Stephen, 2026-11-30: "1 photo
+# for each year of someone's life"). The old ladder was a fixed set of named
+# brackets (baby / toddler / kid / ...) — Margaret had 15,180 photos rendered
+# as 3 tiles — and its successor strided to ~12 tiles, which still gave a
+# forty-year-old one photograph per four years. Years with no photographs are
+# skipped by the caller, so the strip is as long as the archive can fill.
 
 # Bucket key looks like "y5" (a single year) or "y4-7" (a stride of four).
 _AGE_BUCKET_RE = re.compile(r"^y(\d+)(?:-(\d+))?$")
 
 
 def _life_buckets_for(lo_age: int, hi_age: int):
-    """(low, high, label) whole-year buckets covering lo_age..hi_age, strided
-    so the result lands near _TARGET_TILES.
+    """(low, high, label) one-year buckets covering lo_age..hi_age.
 
-    Bounds are whole years and `high` is inclusive of that year, so a bucket
-    (2, 2) means "age two" and matches a photo at age 2.4 — callers compare with
-    `lo <= age < hi + 1`, since ages are fractional.
+    `high` is inclusive of that year, so a bucket (2, 2) means "age two" and
+    matches a photo at age 2.4 — callers compare with `lo <= age < hi + 1`,
+    since ages are fractional. (low and high are always equal now; the pair,
+    and the "y4-7" label form, stay so locks saved under strided buckets
+    still parse.)
 
-    Under ten that works out to one bucket per year; a twenty-year-old gets
-    two-year strides, a forty-year-old four. Bounds come from the ages actually
-    photographed rather than from the person's current age — someone whose
-    pictures stop at five should get a dense strip of those five years, not ten
-    empty brackets covering a life the archive has nothing from.
+    Bounds come from the ages actually photographed rather than from the
+    person's current age — someone whose pictures stop at five gets those
+    five years, not a strip padded out across a life the archive has nothing
+    from.
     """
     lo_age = max(0, int(lo_age))
     hi_age = max(lo_age, int(hi_age))
-    span = hi_age - lo_age + 1
-    step = max(1, math.ceil(span / _TARGET_TILES))
-    out = []
-    for lo in range(lo_age, hi_age + 1, step):
-        hi = lo + step - 1
-        out.append((lo, hi, f"y{lo}" if step == 1 else f"y{lo}-{hi}"))
-    return out
+    return [(age, age, f"y{age}") for age in range(lo_age, hi_age + 1)]
 
 
 def _resolve_locks(locked_by_label, stills, buckets):
