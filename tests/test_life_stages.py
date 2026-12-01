@@ -145,7 +145,7 @@ class TestLifeStageCandidatesEndpoint:
 
 
 class TestAdaptiveAgeBuckets:
-    """The strip should stay roughly _TARGET_TILES long whatever the age."""
+    """One bucket per year of the photographed span, at any age."""
 
     def test_gives_a_young_child_one_bucket_per_year(self):
         # regression: a fixed named ladder (baby/toddler/kid/...) gave an
@@ -156,22 +156,20 @@ class TestAdaptiveAgeBuckets:
         assert all(lo == hi for lo, hi, _ in buckets)
         assert [label for _, _, label in buckets][:3] == ["y0", "y1", "y2"]
 
-    def test_widens_the_stride_as_the_span_grows(self):
-        # A 20-year-old gets two-year strides, a 40-year-old four.
-        assert _life_buckets_for(0, 20)[0][:2] == (0, 1)
-        assert _life_buckets_for(0, 40)[0][:2] == (0, 3)
+    @pytest.mark.parametrize("hi_age", [20, 40, 80])
+    def test_keeps_one_year_per_bucket_however_long_the_life(self, hi_age):
+        # Stephen 2026-11-30: one photograph per year, not a ~12-tile strip
+        # that gave a forty-year-old one frame per four years.
+        buckets = _life_buckets_for(0, hi_age)
+        assert len(buckets) == hi_age + 1
+        assert all(lo == hi for lo, hi, _ in buckets)
 
-    @pytest.mark.parametrize("hi_age", [2, 8, 10, 20, 30, 40, 60, 80, 100])
-    def test_stays_near_the_target_length_at_any_age(self, hi_age):
-        assert len(_life_buckets_for(0, hi_age)) <= 12
-
-    def test_strides_the_photographed_range_not_the_whole_life(self):
-        # Someone photographed only between 20 and 70 should get a dense strip
-        # of those years, not ten empty brackets covering an unphotographed
-        # childhood.
+    def test_covers_the_photographed_range_not_the_whole_life(self):
+        # Someone photographed only between 20 and 70 gets those years, not
+        # brackets covering an unphotographed childhood.
         buckets = _life_buckets_for(20, 70)
-        assert buckets[0][0] == 20
-        assert 10 <= len(buckets) <= 12
+        assert buckets[0] == (20, 20, "y20")
+        assert buckets[-1] == (70, 70, "y70")
 
 
 class TestLockResolution:
@@ -199,11 +197,12 @@ class TestLockResolution:
         out = _resolve_locks({"kid": "p/gone.jpg"}, [], _life_buckets_for(0, 8))
         assert out == {}
 
-    def test_survives_a_widening_stride(self):
-        # Same lock, same photo, but the person has aged into 2-year strides.
+    def test_rekeys_a_lock_saved_under_a_strided_bucket(self):
+        # Locks saved while buckets were strided ("y2-3") land on the photo's
+        # own year now that every bucket is one year.
         stills = [self._still("p/two.jpg", 2.4)]
-        out = _resolve_locks({"y2": "p/two.jpg"}, stills, _life_buckets_for(0, 20))
-        assert out == {"y2-3": "p/two.jpg"}
+        out = _resolve_locks({"y2-3": "p/two.jpg"}, stills, _life_buckets_for(0, 20))
+        assert out == {"y2": "p/two.jpg"}
 
 
 class TestBucketBounds:
