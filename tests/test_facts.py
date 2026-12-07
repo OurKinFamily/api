@@ -1,6 +1,6 @@
-"""Life facts (2026-12-08): one flag per action, living people's facts hidden
-without CAN_VIEW_LIVING_DETAILS, and every change recorded with a scope that
-undo can put back."""
+"""Life facts (2026-12-08): seeing them is CAN_VIEW_PEOPLE like everything
+about a person (db 017), each change has its own flag, and every change is
+recorded with a scope that undo can put back."""
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
@@ -32,13 +32,13 @@ FACT = {"type": "occupation", "value": "shoemaker", "detail": "Alfred Kimball Sh
 
 
 @pytest.mark.parametrize("method,path,body,flag", [
-    ("GET", "/people/p9/facts", None, "CAN_VIEW_FACTS"),
+    ("GET", "/people/p9/facts", None, "CAN_VIEW_PEOPLE"),
     ("POST", "/people/p9/facts", FACT, "CAN_ADD_FACTS"),
     ("PATCH", "/people/p9/facts/f1", FACT, "CAN_EDIT_FACTS"),
     ("DELETE", "/people/p9/facts/f1", None, "CAN_DELETE_FACTS"),
 ])
 async def test_each_action_needs_its_own_flag(monkeypatch, method, path, body, flag):
-    others = {"CAN_VIEW_PEOPLE": "all", "CAN_VIEW_FACTS": "all", "CAN_ADD_FACTS": "all",
+    others = {"CAN_VIEW_PEOPLE": "all", "CAN_ADD_FACTS": "all",
               "CAN_EDIT_FACTS": "all", "CAN_DELETE_FACTS": "all"}
     others.pop(flag)
     _as(monkeypatch, others)
@@ -64,20 +64,28 @@ def _session_returning(*results):
     return ctx
 
 
-async def test_living_peoples_facts_are_hidden_without_living_details(monkeypatch):
-    _as(monkeypatch, {"CAN_VIEW_PEOPLE": "all", "CAN_VIEW_FACTS": "all"})
-    monkeypatch.setattr(facts_mod, "get_session", _session_returning({"living": True}))
+async def test_a_living_persons_facts_show_to_anyone_who_sees_them(monkeypatch):
+    # regression(2026-12-08): gated on CAN_VIEW_LIVING_DETAILS, retired in db 017,
+    # so nobody — the owner included — could see a living person's facts.
+    _as(monkeypatch, {"CAN_VIEW_PEOPLE": "all"})
+    row = {"f": {"id": "f1", **FACT}, "source_title": None, "source_thumb": None}
+    monkeypatch.setattr(facts_mod, "get_session", _session_returning({"id": "p9"}, [row]))
     r = await _call("GET", "/people/p9/facts")
-    assert r.status_code == 200 and r.json()["hidden"] is True and r.json()["facts"] == []
+    assert r.status_code == 200 and len(r.json()["facts"]) == 1
+
+
+async def test_an_unknown_person_is_404(monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PEOPLE": "all"})
+    monkeypatch.setattr(facts_mod, "get_session", _session_returning(None))
+    assert (await _call("GET", "/people/nobody/facts")).status_code == 404
 
 
 async def test_facts_of_the_dead_are_listed_with_their_source(monkeypatch):
-    _as(monkeypatch, {"CAN_VIEW_PEOPLE": "all", "CAN_VIEW_FACTS": "all"})
+    _as(monkeypatch, {"CAN_VIEW_PEOPLE": "all"})
     row = {"f": {"id": "f1", **FACT}, "source_title": "WWI draft card", "source_thumb": None}
-    monkeypatch.setattr(facts_mod, "get_session", _session_returning({"living": False}, [row]))
+    monkeypatch.setattr(facts_mod, "get_session", _session_returning({"id": "p9"}, [row]))
     r = await _call("GET", "/people/p9/facts")
     body = r.json()
-    assert body["hidden"] is False
     assert body["facts"][0]["value"] == "shoemaker"
     assert body["facts"][0]["source_title"] == "WWI draft card"
     assert "occupation" in body["types"]

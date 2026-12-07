@@ -17,8 +17,9 @@ fact came from something in the archive.
 
 Every change is recorded with a {"kind": "facts"} scope (person_history), so it
 shows in Edits and can be undone like any other person change (Core Rule 2).
-Each action has its own flag (Core Rule 1). Living people's facts — where they
-live, what they do — are hidden from anyone without CAN_VIEW_LIVING_DETAILS.
+Seeing them is CAN_VIEW_PEOPLE, like everything else about a person (db 017:
+if you can see someone, you see everything about them; which people is the
+visibility rules' job). Each kind of change has its own flag (Core Rule 1).
 """
 import uuid
 from typing import Literal, Optional
@@ -27,7 +28,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, field_validator
 
 from app.db.neo4j import get_session
-from app.deps import can, require
+from app.deps import require
 from app.log import logger
 from app.services import person_history
 
@@ -87,15 +88,13 @@ def _ctx(request: Request) -> dict:
             "request_id": getattr(request.state, "request_id", None)}
 
 
-@router.get("/{person_id}/facts", dependencies=[require("CAN_VIEW_PEOPLE"), require("CAN_VIEW_FACTS")])
-async def list_facts(person_id: str, request: Request):
+@router.get("/{person_id}/facts", dependencies=[require("CAN_VIEW_PEOPLE")])
+async def list_facts(person_id: str):
     async with get_session() as session:
         person = await (await session.run(
-            "MATCH (p:Person {id: $id}) RETURN p.is_living AS living", id=person_id)).single()
+            "MATCH (p:Person {id: $id}) RETURN p.id AS id", id=person_id)).single()
         if not person:
             raise HTTPException(404, "Person not found")
-        if person["living"] and not can(request, "CAN_VIEW_LIVING_DETAILS"):
-            return {"facts": [], "hidden": True, "types": FACT_TYPES}
         rows = await (await session.run(
             """
             MATCH (:Person {id: $id})-[:HAS_FACT]->(f:Fact)
@@ -110,7 +109,7 @@ async def list_facts(person_id: str, request: Request):
         f["source_title"] = r["source_title"]
         f["source_thumb"] = r["source_thumb"]
         facts.append(f)
-    return {"facts": facts, "hidden": False, "types": FACT_TYPES}
+    return {"facts": facts, "types": FACT_TYPES}
 
 
 @router.post("/{person_id}/facts", status_code=201, dependencies=[require("CAN_ADD_FACTS")])
