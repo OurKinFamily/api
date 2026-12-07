@@ -13,6 +13,9 @@ is recorded as a snapshot of that scope before and after:
   {"kind": "circle_whole", "circle": id}
       the circle itself, everyone in it and who started it — so deleting a
       circle can be undone whole
+  {"kind": "facts", "person": id, "ids": [fact ids]}
+      those life facts (jobs, homes, service…) on that person, whole — so
+      adding, editing and deleting a fact can each be undone
   {"kind": "edges", "ids": [person ids], "types": [...], "media": path?}
       the links of those types among those people (and that photo): parents,
       spouses, siblings (which are links to each parent), connections, and
@@ -55,6 +58,13 @@ def _node(scope: dict) -> tuple[str, str]:
 
 
 async def snapshot(session, scope: dict) -> dict:
+    if scope["kind"] == "facts":
+        rows = await (await session.run(
+            """
+            MATCH (:Person {id: $pid})-[:HAS_FACT]->(f:Fact) WHERE f.id IN $ids
+            RETURN properties(f) AS f ORDER BY f.id
+            """, pid=scope["person"], ids=scope["ids"])).data()
+        return {"facts": [_plain_props(dict(r["f"])) for r in rows]}
     if scope["kind"] == "props":
         label, node = _node(scope)
         rec = await (await session.run(
@@ -111,6 +121,19 @@ async def snapshot(session, scope: dict) -> dict:
 
 
 async def restore(session, scope: dict, state: dict) -> None:
+    if scope["kind"] == "facts":
+        keep = {f["id"]: f for f in state["facts"]}
+        await session.run(
+            """
+            MATCH (:Person {id: $pid})-[:HAS_FACT]->(f:Fact)
+            WHERE f.id IN $ids AND NOT f.id IN $keep DETACH DELETE f
+            """, pid=scope["person"], ids=scope["ids"], keep=list(keep))
+        for fid, props in keep.items():
+            await session.run(
+                """
+                MATCH (p:Person {id: $pid}) MERGE (p)-[:HAS_FACT]->(f:Fact {id: $fid}) SET f = $props
+                """, pid=scope["person"], fid=fid, props=props)
+        return
     if scope["kind"] == "props":
         label, node = _node(scope)
         await session.run(f"MATCH (n:{label} {{id: $id}}) SET n += $props", id=node, props=state["props"])
@@ -192,7 +215,7 @@ async def undo(ch: dict, request: Request, batch_id: str | None = None) -> dict:
     scope = a.get("scope")
     if not scope:
         raise HTTPException(409, "That change can't be undone here.")
-    after_state = {k: a[k] for k in ("props", "edges", "circle", "members", "started_by") if k in a}
+    after_state = {k: a[k] for k in ("props", "edges", "facts", "circle", "members", "started_by") if k in a}
     async with get_session() as session:
         if await snapshot(session, scope) != after_state:
             raise HTTPException(409, CHANGED_SINCE)
