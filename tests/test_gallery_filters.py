@@ -116,3 +116,11 @@ async def test_a_named_place_reads_its_links(monkeypatch):
     cypher, seen = await _call(monkeypatch, "place=pl1")
     assert "(p)-[:AT]->(:Place {id: $place_id})" in cypher
     assert any(kw.get("place_id") == "pl1" for _, kw in seen)
+
+
+@pytest.mark.asyncio
+async def test_a_date_range_takes_whole_days_both_ends(monkeypatch):
+    cypher, seen = await _call(monkeypatch, "date_from=1990-06-01&date_to=1995-12-31")
+    assert "p.timestamp >= $date_from" in cypher and "p.timestamp < $date_to_next" in cypher
+    assert any(kw.get("date_to_next") == "1996-01-01" and kw.get("date_from") == "1990-06-01"
+               for _, kw in seen)

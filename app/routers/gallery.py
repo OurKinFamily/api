@@ -9,7 +9,7 @@ Sort:    actual capture timestamp DESC
 
 import os
 import json
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -76,6 +76,7 @@ def build_media_filters(
     media_type="all", person_ids=None, undated=False, gps="both",
     camera_model=None, unassigned_faces=False, favorited_by=None, scope=("", {}),
     circle_id=None, city=None, state=None, spot=None, place=None,
+    date_from=None, date_to=None,
 ):
     """The gallery's WHERE clause, shared by every endpoint that lists media.
 
@@ -127,6 +128,15 @@ def build_media_filters(
     if effective_to is not None:
         conditions.append("p.timestamp < $ts_to")
         params["ts_to"] = effective_to
+    # The gallery's date filter: whole days, both ends included. Kept apart
+    # from ts_from / ts_to, which the timeline uses to load one month at a
+    # time — the two narrow together. Undated media falls out, having no date.
+    if date_from:
+        conditions.append("p.timestamp >= $date_from")
+        params["date_from"] = date_from
+    if date_to:
+        conditions.append("p.timestamp < $date_to_next")
+        params["date_to_next"] = (date.fromisoformat(date_to) + timedelta(days=1)).isoformat()
     if media_type == "photo":
         conditions.append("p:Photo")
     elif media_type == "video":
@@ -270,6 +280,8 @@ async def list_media(
     state:          Optional[str] = Query(default=None, max_length=8),    # location_state, "TX"
     spot:           Optional[str] = Query(default=None, max_length=200),  # a place_name tag
     place:          Optional[str] = Query(default=None, max_length=64),   # a :Place id
+    date_from:      Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    date_to:        Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     request:        Request       = None,
 ):
     favorited_by = await _favoriting_person(request, favorites, favorites_of)
@@ -286,6 +298,7 @@ async def list_media(
         camera_model=camera_model, unassigned_faces=unassigned_faces,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
         city=city, state=state, spot=await _spot_names(spot), place=place,
+        date_from=date_from, date_to=date_to,
     )
     params: dict = {"offset": offset, "limit": limit, **filter_params}
 
@@ -375,6 +388,8 @@ async def media_counts(
     state:          Optional[str] = Query(default=None, max_length=8),
     spot:           Optional[str] = Query(default=None, max_length=200),
     place:          Optional[str] = Query(default=None, max_length=64),
+    date_from:      Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    date_to:        Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     request:        Request       = None,
 ):
     """How many media items fall in each date bucket, newest first.
@@ -407,6 +422,7 @@ async def media_counts(
         person_ids=person_ids, gps=gps, camera_model=camera_model,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
         city=city, state=state, spot=await _spot_names(spot), place=place,
+        date_from=date_from, date_to=date_to,
     )
     # Undated media has no bucket to live in; the grid shows it in its own
     # section, so exclude it here rather than inventing a date.
