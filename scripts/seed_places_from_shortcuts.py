@@ -32,7 +32,7 @@ NS = uuid.UUID("6f1c2a52-6a8e-4c1e-9a43-0d6b1c0f7a11")
 
 # Decided with Stephen, 2026-12-08.
 NAMES = {
-    "didi-house": ("Didi's house", ["Didi's house", "Haverhill house (Didi's)"]),
+    "didi-house": ("Didi's house", ["Didi's house", "Diane's house", "Haverhill house (Didi's)"]),
     "haverhill-house": ("Haverhill house", []),   # his own childhood home, not Didi's
     "timberlane": ("Timberlane Regional High School", ["Timberlane Regional High School"]),
     "capital-one-hq": ("Capital One HQ", []),
