@@ -147,8 +147,11 @@ async def list_people(request: Request, viewer_id: str | None = None):
         ]
 
 
+MAX_ANCESTOR_GENERATIONS = 30
+
+
 @router.get("/{person_id}/ancestors", dependencies=[require("CAN_VIEW_PEOPLE")])
-async def person_ancestors(person_id: str, generations: int = 5):
+async def person_ancestors(person_id: str, generations: int = MAX_ANCESTOR_GENERATIONS):
     """Somebody's ancestors, numbered for a pedigree chart.
 
     Ahnentafel numbering: the subject is 1, their father 2, their mother 3, and
@@ -161,7 +164,9 @@ async def person_ancestors(person_id: str, generations: int = 5):
     graph returns them. That is a guess about which side of the chart somebody
     sits on, not about who they are.
     """
-    generations = max(1, min(generations, 8))
+    # Walk until the records run out. The cap is only a backstop against a
+    # PARENT_OF loop in bad data; nobody's tree is thirty generations deep.
+    generations = max(1, min(generations, MAX_ANCESTOR_GENERATIONS))
     frontier = {1: person_id}
     people: dict[int, dict] = {}
 
