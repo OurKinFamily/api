@@ -9,6 +9,7 @@ from app.db.neo4j import get_session
 from app.config import settings, with_v
 from app.log import logger
 from app.deps import is_admin_request, require
+from app.routers.media import AUDIO_EXTS
 
 
 def _ctx(request: Request) -> dict:
@@ -97,6 +98,9 @@ def _item_from_node(d: dict) -> dict:
     path = d["path"]
 
     is_video = bool(d.get("is_video"))
+    # A recording -- an interview, a tape. Read off the file rather than a
+    # flag, the way the media router guards it, so the two cannot disagree.
+    is_audio = Path(path).suffix.lower() in AUDIO_EXTS
 
     audio_url = None
     if d.get("audio_file"):
@@ -105,7 +109,9 @@ def _item_from_node(d: dict) -> dict:
             audio_url = with_v(f"/api/media/{audio_rel}")
 
     # videos use their poster jpg as the thumbnail; images use the webp thumb route
-    if is_video and d.get("poster_path"):
+    # A recording has no picture of its own; the importer draws it a title
+    # card, kept as poster_path exactly like a video's.
+    if (is_video or is_audio) and d.get("poster_path"):
         thumb_url = with_v(f"/api/media/{d['poster_path']}")
     else:
         thumb_url = with_v(f"/api/media/thumb/{path}")
@@ -117,6 +123,8 @@ def _item_from_node(d: dict) -> dict:
         "url": with_v(f"/api/media/{path}"),
         "thumb_url": thumb_url,
         "is_video": is_video,
+        "is_audio": is_audio,
+        "duration": d.get("duration"),
         "subtitle_url": subtitle_url,
         "page_number": d.get("page_number"),
         "transcription": d.get("transcription"),

@@ -44,6 +44,17 @@ def _guard_video(path: str, request: Request) -> None:
     if Path(path).suffix.lower() in VIDEO_EXTS and not can(request, "CAN_PLAY_VIDEOS"):
         raise HTTPException(status_code=403, detail="Not allowed")
 
+
+def _guard_audio(path: str, request: Request) -> None:
+    """403 if PATH is a sound recording and the asker may not play audio.
+
+    Interviews, tapes, and the narration recorded over a scrapbook page. Its
+    own flag (CAN_PLAY_AUDIO), not CAN_PLAY_VIDEOS: an interview is often more
+    personal than any home movie, and who may hear one is a separate question.
+    """
+    if Path(path).suffix.lower() in AUDIO_EXTS and not can(request, "CAN_PLAY_AUDIO"):
+        raise HTTPException(status_code=403, detail="Not allowed")
+
 router = APIRouter(prefix="/media", tags=["media"])
 
 # `immutable` was a promise these bytes never change, and it was false: a photo
@@ -118,6 +129,7 @@ THUMB_FALLBACK_ROOT = Path("/tmp/thumbs")
 THUMB_MAX = 600  # longest edge in px — matches workshop gen_thumbs.py, which pre-builds __thumbs
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".tif", ".tiff", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi"}
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"}
 
 
 @lru_cache(maxsize=8192)
@@ -226,7 +238,8 @@ async def serve_vtt(path: str, request: Request):
     _guard_photo(path, request)
     await _guard_scope(path, request)
     _guard_video(path, request)
-    # path is the video path; the .srt sits next to it (video stem + .srt)
+    _guard_audio(path, request)
+    # path is the video (or recording's) path; the .srt sits next to it (video stem + .srt)
     video = (settings.photos_root / path).resolve()
     try:
         video.relative_to(settings.photos_root.resolve())
@@ -292,6 +305,7 @@ async def _archive_file(path: str, request: Request) -> Path:
     _guard_photo(path, request)
     await _guard_scope(path, request)
     _guard_video(path, request)
+    _guard_audio(path, request)
     full_path = settings.photos_root / path
     if not full_path.exists() or not full_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
@@ -381,6 +395,13 @@ async def serve_media(path: str, request: Request):
             full_path = proxy
         else:
             media_type = _playable_type(full_path)
+    # Same idea for sound: an interview recorder writes uncompressed WAV, about
+    # 600 MB an hour, which is a long wait over the tunnel before the first
+    # word. workshop's audio importer leaves an AAC copy beside it in __web.
+    elif full_path.suffix.lower() in AUDIO_EXTS:
+        proxy = settings.photos_root / "__web" / Path(path).with_suffix(".web.m4a")
+        if proxy.exists():
+            full_path = proxy
     # Viewing without CAN_DOWNLOAD_ORIGINALS shows a share copy, so saving
     # what's on screen gives no more than "Download to share" would.
     # Text files (transcripts and the like) are passed through as they are.

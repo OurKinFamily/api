@@ -76,7 +76,7 @@ async def test_with_the_flag_the_gate_lets_them_through(photos, path):
 
 @pytest.mark.parametrize("path", [
     "/media/heritage/young/baby-book/p1.jpg", "/media/__faces/crops/x.jpg",
-    "/media/__people/p1.jpg", "/media/voices/patty.m4a",
+    "/media/__people/p1.jpg", "/media/voices/transcripts/patty.txt",
 ])
 async def test_other_trees_are_not_photos(no_photos, path):
     assert (await _get(path)).status_code == 404
@@ -113,6 +113,38 @@ async def test_with_videos_the_clip_gets_through(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "photos_root", tmp_path)
     _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_PLAY_VIDEOS": "all"})
     assert (await _get("/media/archive/2020/01/clip.mov")).status_code == 404
+
+
+# ── CAN_PLAY_AUDIO ─────────────────────────────────────────────────────────
+# Interviews and tapes, and their transcripts, answer to their own flag;
+# CAN_PLAY_VIDEOS does not open them. The recording's title card (a .jpg)
+# stays visible.
+
+@pytest.mark.parametrize("path", [
+    "/media/heritage/young/interview/talk.WAV", "/media/heritage/young/interview/talk.m4a",
+    "/media/vtt/heritage/young/interview/talk.wav",
+])
+async def test_without_audio_the_recording_is_refused(monkeypatch, tmp_path, path):
+    monkeypatch.setattr(settings, "photos_root", tmp_path)
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_PLAY_VIDEOS": "all"})
+    assert (await _get(path)).status_code == 403
+
+
+async def test_without_audio_the_title_card_still_shows(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "photos_root", tmp_path)
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+    assert (await _get("/media/heritage/young/interview/talk.wav.poster.jpg")).status_code == 404
+
+
+async def test_with_audio_the_web_copy_is_served(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "photos_root", tmp_path)
+    _as(monkeypatch, {"CAN_PLAY_AUDIO": "all"})
+    (tmp_path / "heritage/young/interview").mkdir(parents=True)
+    (tmp_path / "heritage/young/interview/talk.wav").write_bytes(b"RIFF" + b"0" * 64)
+    (tmp_path / "__web/heritage/young/interview").mkdir(parents=True)
+    (tmp_path / "__web/heritage/young/interview/talk.web.m4a").write_bytes(b"small")
+    r = await _get("/media/heritage/young/interview/talk.wav")
+    assert r.status_code == 200 and r.content == b"small"
 
 
 # ── CAN_VIEW_PHOTO_INFO ────────────────────────────────────────────────────
