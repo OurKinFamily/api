@@ -84,6 +84,9 @@ ENTITLED_WRITE_PATTERNS = (
     ("POST", re.compile(r"^/people/[^/]+/(relationships|connections|photos|faces)$")),
     ("DELETE", re.compile(r"^/people/[^/]+/(relationships|connections/[^/]+)$")),
     ("PUT", re.compile(r"^/people/[^/]+/(avatar|cover|biography)$")),
+    # Life facts: CAN_ADD_FACTS / CAN_EDIT_FACTS / CAN_DELETE_FACTS (app/routers/facts.py).
+    ("POST", re.compile(r"^/people/[^/]+/facts$")),
+    ("PATCH", re.compile(r"^/people/[^/]+/facts/[^/]+$")), ("DELETE", re.compile(r"^/people/[^/]+/facts/[^/]+$")),
     # Albums: each endpoint checks its flag and scope (app/routers/albums.py).
     ("PATCH", re.compile(r"^/albums/[^/]+$")), ("DELETE", re.compile(r"^/albums/[^/]+$")),
     ("POST", re.compile(r"^/albums/[^/]+/media$")), ("DELETE", re.compile(r"^/albums/[^/]+/media$")),

@@ -95,6 +95,7 @@ Per router, every mutation endpoint emits one terminal event:
 | Router | Endpoints → Events |
 |---|---|
 | `people` | POST → `person.created`, PATCH → `person.updated`, DELETE → `person.deleted`, POST /relationships → `relationship.created`, DELETE /relationships → `relationship.deleted`, POST /merge → `person.merged` |
+| `facts` | POST /people/{id}/facts → `fact.created`, PATCH /people/{id}/facts/{fid} → `fact.updated`, DELETE → `fact.deleted` |
 | `media` | (currently read-mostly; if any mutations exist, add them) |
 | `gallery` | DELETE → `media.deleted`, PATCH → `media.redated` ✓ |
 | `faces` | POST /search/assign → `face.assigned` per face ✓, DELETE /assignment → `face.unassigned`, POST /clusters/{id}/assign → `cluster.assigned` + per-face `face.assigned`, POST /clusters/{id}/skip → `cluster.skipped` |

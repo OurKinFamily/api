@@ -7,7 +7,7 @@ from app.middleware.auth import AuthMiddleware
 from app.middleware.request_log import RequestLogMiddleware
 from app.middleware.session import SessionMiddleware
 from app.routers import auth, users_admin, permissions_admin
-from app.routers import people, media, jobs, gallery, faces, admin, places, groups, suggestions, heritage, me, albums, search, changes, face_tags
+from app.routers import people, media, jobs, gallery, faces, admin, places, groups, suggestions, heritage, me, albums, search, changes, face_tags, facts
 
 
 @asynccontextmanager
@@ -56,3 +56,4 @@ app.include_router(me.router)
 app.include_router(albums.router)
 app.include_router(search.router)
 app.include_router(changes.router)
+app.include_router(facts.router)
