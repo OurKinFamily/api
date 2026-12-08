@@ -18,6 +18,7 @@ from app.deps import can, is_admin_request, require
 from app.routers.albums import _current_user_id, _owner, _scope, _visible_where
 from app.routers.groups import _listed_where
 from app.routers.heritage import _VISIBLE, _me_pid
+from app.services.places import spot_key
 
 router = APIRouter(prefix="/lookup", tags=["lookup"])
 
@@ -88,13 +89,6 @@ US_STATES = {
 }
 
 
-def spot_key(name: str) -> str:
-    """One tag however it was spelled: "sandown-nh-house", "Sandown NH house"
-    → "sandown nh house". SPOT_KEY is the same thing in Cypher."""
-    n = name.lower().replace("'", "").replace(",", "").replace("-", " ").replace("_", " ")
-    return " ".join(n.split())
-
-
 async def spot_names(session, spot: str) -> list[str]:
     """Every spelling of a tag in the archive ("Sandown house" → also
     "sandown-house"), for an indexed `place_name IN $names`."""
@@ -110,8 +104,11 @@ def spot_title(variants: list[str]) -> str:
     careful = [v for v in variants if v != v.lower() or " " in v]
     if careful:
         return max(careful, key=lambda v: (v != v.lower(), len(v)))
-    return " ".join(w.upper() if w.upper() in US_STATES else w.capitalize()
+    return " ".join(w.upper() if w.upper() in US_STATES or w in _ACRONYMS else w.capitalize()
                     for w in spot_key(variants[0]).split())
+
+
+_ACRONYMS = {"ymca", "unca", "hs", "hq", "fpsf", "nye", "c&j"}
 
 
 def match_spots(rows: list, rx: re.Pattern, towns: set[str] = frozenset()) -> list:
@@ -131,6 +128,16 @@ def match_spots(rows: list, rx: re.Pattern, towns: set[str] = frozenset()) -> li
         title = spot_title(f["variants"])
         if rx.search(title.lower()) or rx.search(key):
             out.append({"title": title, "spot": key, "variants": f["variants"], "photos": f["photos"]})
+    return out
+
+
+def match_named(rows: list, rx: re.Pattern) -> list:
+    """Named places (:Place) found by their name or any other name they go by."""
+    out = []
+    for r in rows:
+        names = [r["name"], *r["aliases"]]
+        if any(rx.search(n.lower()) or rx.search(spot_key(n)) for n in names):
+            out.append({"title": r["name"], "place_id": r["id"], "photos": r["photos"]})
     return out
 
 
@@ -176,15 +183,26 @@ async def _places(session, request, p: dict, per: int, rx_py: re.Pattern) -> dic
         MATCH (m:Media) WHERE m.place_name IS NOT NULL {scope}
         RETURN m.place_name AS name, count(m) AS photos
         """, **pp)).data()
+    named = await (await session.run(
+        """
+        MATCH (pl:Place)
+        RETURN pl.id AS id, pl.name AS name, coalesce(pl.aliases, []) AS aliases,
+               COUNT { (pl)<-[:AT]-(:Media) } AS photos
+        """)).data()
     ql = p["ql"]
+    # A tag that is one of a place's names belongs to the place, not a row of its own.
+    taken = {spot_key(a) for pl in named for a in [pl["name"], *pl["aliases"]]}
+    tags = [t for t in tags if spot_key(t["name"] or "") not in taken]
     towns = {spot_key(r["city"]) for r in rows} | \
             {spot_key(f"{r['city']}, {r['state']}") for r in rows if r["state"]}
-    hits = match_places(rows, rx_py, ql) + match_spots(tags, rx_py, towns)
+    hits = match_places(rows, rx_py, ql) + match_spots(tags, rx_py, towns) + match_named(named, rx_py)
     hits.sort(key=lambda t: (not t["title"].lower().startswith(ql), -t["photos"], t["title"]))
     items = []
     for h in hits[:per]:
-        kind = "Tagged spot · " if h.get("spot") else "State · " if h.get("is_state") else ""
-        items.append({"id": h.get("spot") or f"{h.get('city') or ''}|{h.get('state') or ''}",
+        kind = ("Place · " if h.get("place_id") else "Tagged spot · " if h.get("spot")
+                else "State · " if h.get("is_state") else "")
+        items.append({"id": h.get("place_id") or h.get("spot") or f"{h.get('city') or ''}|{h.get('state') or ''}",
+                      "place_id": h.get("place_id"),
                       "title": h["title"], "city": h.get("city"), "state": h.get("state"),
                       "spot": h.get("spot"), "variants": h.get("variants"),
                       "subtitle": kind + _photos(h["photos"])})
@@ -271,6 +289,7 @@ _SAMPLE_FROM = {
               "ELSE m.location_state = row.state END WITH m",
     "states": "MATCH (m:Media) WHERE m.location_state = row.state AND (m:Photo OR m:Video) WITH m",
     "spots": "MATCH (m:Media) WHERE m.place_name IN row.variants AND (m:Photo OR m:Video) WITH m",
+    "named": "MATCH (:Place {id: row.id})<-[:AT]-(m:Media) WHERE (m:Photo OR m:Video) WITH m",
     # Scrapbook pages, not photographs: no photo scope, but no clips either.
     "scrapbooks": "MATCH (:Collection {id: row.id})<-[:PART_OF*0..]-(:Collection)-[:CONTAINS]->(m:Media) "
                   "WHERE NOT m:Video AND NOT m:Audio WITH m",
@@ -278,13 +297,15 @@ _SAMPLE_FROM = {
 
 
 def _place_kind(item: dict) -> str:
+    if item.get("place_id"):
+        return "named"
     return "spots" if item.get("spot") else "towns" if item.get("city") else "states"
 
 
 async def add_samples(session, request, group: dict) -> None:
     """Give each item in `group` up to SAMPLES photo paths, as `samples`."""
     if group["key"] == "places":   # towns, states and spots each ask their own way
-        for kind in ("towns", "states", "spots"):
+        for kind in ("towns", "states", "spots", "named"):
             await add_samples(session, request, {"key": kind, "items": [
                 it for it in group["items"] if _place_kind(it) == kind]})
         return

@@ -94,6 +94,8 @@ async def apply(session, path: str, field: str, value: dict) -> None:
     if not await (await session.run(_APPLY[field], path=path, v=value)).single():
         raise HTTPException(404, "Photo not found")
     if field == "place":
+        from app.services.places import relink_photo
+        await relink_photo(session, path)
         _place_to_files(path, value)
 
 

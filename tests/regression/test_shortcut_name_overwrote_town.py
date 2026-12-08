@@ -31,6 +31,11 @@ class _Session:
         return _Result(_Rec(path=kw.get("path")))
 
 
+def _set(s):
+    """The location write itself (relinking places runs after it)."""
+    return next((q, kw) for q, kw in s.runs if "SET m.original_latitude" in q)
+
+
 async def _apply(tmp_path, monkeypatch, town, towns=None):
     (tmp_path / "a.jpg").write_bytes(b"x")
     monkeypatch.setattr(gallery.settings, "photos_root", tmp_path)
@@ -42,7 +47,7 @@ async def _apply(tmp_path, monkeypatch, town, towns=None):
 
 async def test_the_name_is_the_spot_and_the_town_comes_from_a_neighbour(tmp_path, monkeypatch):
     s = await _apply(tmp_path, monkeypatch, ("Sandown", "NH"))
-    q, kw = s.runs[-1]
+    q, kw = _set(s)
     assert "m.place_name      = $place_name" in q
     assert "coalesce($place_name, m.location_city)" not in q
     assert kw["place_name"] == "sandown-nh-house"
@@ -51,8 +56,13 @@ async def test_the_name_is_the_spot_and_the_town_comes_from_a_neighbour(tmp_path
 
 async def test_with_no_neighbour_the_town_it_had_stays(tmp_path, monkeypatch):
     s = await _apply(tmp_path, monkeypatch, None)
-    q, kw = s.runs[-1]
+    q, kw = _set(s)
     assert kw["city"] is None and "coalesce($city, m.location_city)" in q
+
+
+async def test_the_photo_is_relinked_to_named_places(tmp_path, monkeypatch):
+    s = await _apply(tmp_path, monkeypatch, ("Sandown", "NH"))
+    assert any("MERGE (m)-[:AT]->(pl)" in q for q, _ in s.runs)
 
 
 async def test_a_bulk_edit_looks_the_spot_up_once(tmp_path, monkeypatch):
@@ -60,7 +70,7 @@ async def test_a_bulk_edit_looks_the_spot_up_once(tmp_path, monkeypatch):
     await _apply(tmp_path, monkeypatch, ("Sandown", "NH"), towns)
     s = await _apply(tmp_path, monkeypatch, ("Elsewhere", "XX"), towns)
     assert not any("ORDER BY (n.latitude" in q for q, _ in s.runs)
-    assert s.runs[-1][1]["city"] == "Sandown"
+    assert _set(s)[1]["city"] == "Sandown"
 
 
 def test_an_old_history_entry_reads_its_place_name_as_the_town():

@@ -109,3 +109,10 @@ class TestPlaceFilter:
     async def test_absent_place_adds_no_predicate(self, monkeypatch):
         cypher, _ = await _call(monkeypatch, "")
         assert "location_city" not in cypher and "location_state" not in cypher
+
+
+@pytest.mark.asyncio
+async def test_a_named_place_reads_its_links(monkeypatch):
+    cypher, seen = await _call(monkeypatch, "place=pl1")
+    assert "(p)-[:AT]->(:Place {id: $place_id})" in cypher
+    assert any(kw.get("place_id") == "pl1" for _, kw in seen)

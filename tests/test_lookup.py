@@ -201,3 +201,10 @@ def test_spellings_of_one_tag_are_one_spot_and_town_names_are_left_to_towns():
 
 def test_a_slug_alone_is_tidied_for_show():
     assert lookup.spot_title(["sandown-nh-house"]) == "Sandown NH House"
+
+
+def test_a_named_place_is_found_by_any_name_it_goes_by():
+    rows = [{"id": "pl1", "name": "Didi's house", "aliases": ["didis", "didi-house"], "photos": 1250},
+            {"id": "pl2", "name": "Grammy House", "aliases": ["grammys"], "photos": 1448}]
+    assert [h["place_id"] for h in lookup.match_named(rows, _rx("didi"))] == ["pl1"]
+    assert [h["place_id"] for h in lookup.match_named(rows, _rx("grammys"))] == ["pl2"]

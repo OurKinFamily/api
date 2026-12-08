@@ -75,7 +75,7 @@ def build_media_filters(
     year_from=None, year_to=None, ts_from=None, ts_to=None,
     media_type="all", person_ids=None, undated=False, gps="both",
     camera_model=None, unassigned_faces=False, favorited_by=None, scope=("", {}),
-    circle_id=None, city=None, state=None, spot=None,
+    circle_id=None, city=None, state=None, spot=None, place=None,
 ):
     """The gallery's WHERE clause, shared by every endpoint that lists media.
 
@@ -146,6 +146,10 @@ def build_media_filters(
         conditions.append("p.location_state = $place_state")
         params["place_state"] = state
     # A spot tagged by hand ("Sandown house"), however its name was spelled.
+    # A named place (:Place): the photos linked AT it (app.services.places).
+    if place:
+        conditions.append("EXISTS { (p)-[:AT]->(:Place {id: $place_id}) }")
+        params["place_id"] = place
     # `spot` is the list of its spellings (lookup.spot_names).
     if spot:
         conditions.append("p.place_name IN $spot_names")
@@ -265,6 +269,7 @@ async def list_media(
     city:           Optional[str] = Query(default=None, max_length=120),  # location_city
     state:          Optional[str] = Query(default=None, max_length=8),    # location_state, "TX"
     spot:           Optional[str] = Query(default=None, max_length=200),  # a place_name tag
+    place:          Optional[str] = Query(default=None, max_length=64),   # a :Place id
     request:        Request       = None,
 ):
     favorited_by = await _favoriting_person(request, favorites, favorites_of)
@@ -280,7 +285,7 @@ async def list_media(
         person_ids=person_ids, undated=undated, gps=gps,
         camera_model=camera_model, unassigned_faces=unassigned_faces,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
-        city=city, state=state, spot=await _spot_names(spot),
+        city=city, state=state, spot=await _spot_names(spot), place=place,
     )
     params: dict = {"offset": offset, "limit": limit, **filter_params}
 
@@ -369,6 +374,7 @@ async def media_counts(
     city:           Optional[str] = Query(default=None, max_length=120),
     state:          Optional[str] = Query(default=None, max_length=8),
     spot:           Optional[str] = Query(default=None, max_length=200),
+    place:          Optional[str] = Query(default=None, max_length=64),
     request:        Request       = None,
 ):
     """How many media items fall in each date bucket, newest first.
@@ -400,7 +406,7 @@ async def media_counts(
         include_hidden=include_hidden, only_hidden=only_hidden, media_type=media_type,
         person_ids=person_ids, gps=gps, camera_model=camera_model,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
-        city=city, state=state, spot=await _spot_names(spot),
+        city=city, state=state, spot=await _spot_names(spot), place=place,
     )
     # Undated media has no bucket to live in; the grid shows it in its own
     # section, so exclude it here rather than inventing a date.
@@ -675,6 +681,8 @@ async def _apply_location(session, path: str, lat: float, lon: float, place_name
     )
     if not await result.single():
         return {"path": path, "ok": False, "error": "node not found"}
+    from app.services.places import relink_photo
+    await relink_photo(session, path)   # which named places it is now at
 
     # Sidecar + EXIF — best-effort. Graph is the filter's source of truth, so a
     # sidecar/EXIF hiccup doesn't fail the item.
