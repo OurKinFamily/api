@@ -173,8 +173,13 @@ async def _scrapbooks(session, request, p: dict, per: int) -> dict:
 async def _groups(session, request, p: dict, per: int, scope: str) -> dict:
     rec = await (await session.run(
         f"""
-        MATCH (g:Group) WHERE toLower(g.name) =~ $rx AND {_listed_where(scope)}
-        WITH g ORDER BY {_first_rank("g.name")}, g.name
+        MATCH (g:Group)
+        WHERE (toLower(g.name) =~ $rx OR toLower(coalesce(g.location_name, '')) =~ $rx)
+          AND {_listed_where(scope)}
+        // Found by its town ("plaistow" → Timberlane Regional) as well as its
+        // name; ones whose name matches come first.
+        WITH g ORDER BY CASE WHEN toLower(g.name) =~ $rx THEN 0 ELSE 1 END,
+                        {_first_rank("g.name")}, g.name
         WITH collect({{id: g.id, title: g.name, type: g.type, at: g.location_name}}) AS hits
         RETURN size(hits) AS total, hits[0..$per] AS rows
         """, **p, per=per, uid=await _current_user_id(request))).single()
