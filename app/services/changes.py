@@ -36,9 +36,12 @@ _READ = {
     "date": """MATCH (m:Media {path: $path})
                RETURN {timestamp: m.timestamp, precision: m.timestamp_precision,
                        source: m.timestamp_source, confidence: m.timestamp_confidence} AS v""",
+    # The town (location_city/state) and the spot's own name (place_name) are
+    # separate since 2026-12-08; older entries hold the town as place_name.
     "place": """MATCH (m:Media {path: $path})
                 RETURN {latitude: m.latitude, longitude: m.longitude,
-                        place_name: m.location_city, source: m.location_source} AS v""",
+                        place_name: m.place_name, city: m.location_city,
+                        state: m.location_state, source: m.location_source} AS v""",
     "caption": "MATCH (m:Media {path: $path}) RETURN {description: m.description} AS v",
     "hidden": """MATCH (m:Media {path: $path})
                  RETURN {hidden: coalesce(m.hidden, false), reason: m.hidden_reason} AS v""",
@@ -54,7 +57,8 @@ _APPLY = {
                RETURN m.path AS path""",
     "place": """MATCH (m:Media {path: $path})
                 SET m.latitude = $v.latitude, m.longitude = $v.longitude,
-                    m.location_city = $v.place_name, m.location_source = $v.source
+                    m.location_city = $v.city, m.location_state = $v.state,
+                    m.place_name = $v.place_name, m.location_source = $v.source
                 RETURN m.path AS path""",
     "caption": "MATCH (m:Media {path: $path}) SET m.description = $v.description RETURN m.path AS path",
     "hidden": """MATCH (m:Media {path: $path})
@@ -73,8 +77,20 @@ async def read(session, path: str, field: str) -> dict | None:
     return dict(rec["v"]) if rec else None
 
 
+def _legacy_place(value: dict, now: dict | None) -> dict:
+    """A place recorded before town and spot were split: its place_name was
+    the town. Read it that way, and leave the state and spot as they are."""
+    if "city" in value:
+        return value
+    now = now or {}
+    return {**value, "city": value.get("place_name"), "state": now.get("state"),
+            "place_name": now.get("place_name")}
+
+
 async def apply(session, path: str, field: str, value: dict) -> None:
     """Make VALUE the field's value everywhere that edit writes it."""
+    if field == "place" and "city" not in value:
+        value = _legacy_place(value, await read(session, path, "place"))
     if not await (await session.run(_APPLY[field], path=path, v=value)).single():
         raise HTTPException(404, "Photo not found")
     if field == "place":
@@ -90,7 +106,8 @@ def _place_to_files(path: str, value: dict) -> None:
     lat, lon = value.get("latitude"), value.get("longitude")
     try:
         if lat is not None and lon is not None:
-            _write_sidecar_location(Path(str(full) + ".json"), lat, lon, value.get("place_name"))
+            _write_sidecar_location(Path(str(full) + ".json"), lat, lon, value.get("place_name"),
+                                    value.get("city"))
             _write_exif_gps(full, lat, lon)
         else:
             _clear_sidecar_location(Path(str(full) + ".json"))

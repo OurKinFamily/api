@@ -542,7 +542,8 @@ class LocationBody(BaseModel):
         return v
 
 
-def _write_sidecar_location(sidecar: Path, lat: float, lon: float, place_name: Optional[str]) -> None:
+def _write_sidecar_location(sidecar: Path, lat: float, lon: float, place_name: Optional[str],
+                            city: Optional[str] = None) -> None:
     """Set location.primary (+ optional geolocation.city) in the .json sidecar,
     matching the shape /gallery/detail reads (results[0].metadata or metadata)."""
     data = json.loads(sidecar.read_text()) if sidecar.exists() else {}
@@ -566,8 +567,13 @@ def _write_sidecar_location(sidecar: Path, lat: float, lon: float, place_name: O
         "source": "manual",
         "sourceDetails": "Manually set in app",
     }
+    # The town under geolocation.city, the spot's own name beside it.
+    if city:
+        _dict_at(loc, "geolocation")["city"] = city
     if place_name:
-        _dict_at(loc, "geolocation")["city"] = place_name
+        loc["place_name"] = place_name
+    else:
+        loc.pop("place_name", None)
     sidecar.write_text(json.dumps(data, indent=2))
 
 
@@ -597,12 +603,46 @@ def _write_exif_gps(full_path: Path, lat: float, lon: float) -> bool:
         return False
 
 
-async def _apply_location(session, path: str, lat: float, lon: float, place_name: Optional[str]) -> dict:
+# How far to look for a neighbour that already knows its town (~3 km).
+_TOWN_REACH = 0.03
+
+
+async def town_near(session, lat: float, lon: float) -> tuple[str | None, str | None]:
+    """The town and state of the nearest photograph that was geocoded (not
+    set by hand), within about 3 km — offline, from what the archive knows."""
+    rec = await (await session.run(
+        """
+        MATCH (n:Media)
+        WHERE n.latitude > $lat - $r AND n.latitude < $lat + $r
+          AND n.longitude > $lon - $r AND n.longitude < $lon + $r
+          AND n.location_city IS NOT NULL AND coalesce(n.location_source, '') <> 'manual'
+        WITH n ORDER BY (n.latitude - $lat) ^ 2 + (n.longitude - $lon) ^ 2 LIMIT 1
+        RETURN n.location_city AS city, n.location_state AS state
+        """, lat=lat, lon=lon, r=_TOWN_REACH)).single()
+    return (rec.get("city"), rec.get("state")) if rec else (None, None)
+
+
+async def _apply_location(session, path: str, lat: float, lon: float, place_name: Optional[str],
+                          towns: dict | None = None) -> dict:
     """Trickle one file's GPS to graph + sidecar + EXIF. Shared by the single
-    and bulk endpoints. Returns a per-item result dict (never raises)."""
+    and bulk endpoints. Returns a per-item result dict (never raises).
+
+    A place's name ("sandown-nh-house", "Grammy's") is its own field,
+    place_name. Until 2026-12-08 it was written over location_city, which
+    took the photo out of its town for the header search and the gallery's
+    place filter. The town now comes from the nearest geocoded neighbour;
+    with none near, the town it had stays. `towns` caches that per spot
+    across a bulk edit."""
     full_path = settings.photos_root / path
     if not full_path.exists():
         return {"path": path, "ok": False, "error": "file not found"}
+    spot = (round(lat, 4), round(lon, 4))
+    if towns is not None and spot in towns:
+        city, state = towns[spot]
+    else:
+        city, state = await town_near(session, lat, lon)
+        if towns is not None:
+            towns[spot] = (city, state)
     result = await session.run(
         """
         MATCH (m:Media {path: $path})
@@ -611,10 +651,12 @@ async def _apply_location(session, path: str, lat: float, lon: float, place_name
             m.latitude        = $lat,
             m.longitude       = $lon,
             m.location_source = 'manual',
-            m.location_city   = coalesce($place_name, m.location_city)
+            m.place_name      = $place_name,
+            m.location_city   = coalesce($city, m.location_city),
+            m.location_state  = CASE WHEN $city IS NULL THEN m.location_state ELSE $state END
         RETURN m.path AS path
         """,
-        path=path, lat=lat, lon=lon, place_name=place_name,
+        path=path, lat=lat, lon=lon, place_name=place_name, city=city, state=state,
     )
     if not await result.single():
         return {"path": path, "ok": False, "error": "node not found"}
@@ -623,7 +665,7 @@ async def _apply_location(session, path: str, lat: float, lon: float, place_name
     # sidecar/EXIF hiccup doesn't fail the item.
     sidecar_ok = False
     try:
-        _write_sidecar_location(Path(str(full_path) + ".json"), lat, lon, place_name)
+        _write_sidecar_location(Path(str(full_path) + ".json"), lat, lon, place_name, city)
         sidecar_ok = True
     except Exception as e:
         log.warning(f"sidecar location write failed for {path}: {e}")
@@ -727,10 +769,11 @@ async def bulk_set_location(request: Request, body: BulkLocationBody):
     import uuid
     bulk_id = uuid.uuid4().hex[:12]
     results = []
+    towns: dict = {}   # one neighbour lookup per spot, not per photo
     async with get_session() as session:
         for p in body.paths:
             before = await history.read(session, p, "place")
-            res = await _apply_location(session, p, body.latitude, body.longitude, body.place_name)
+            res = await _apply_location(session, p, body.latitude, body.longitude, body.place_name, towns)
             if res["ok"]:
                 after = await history.read(session, p, "place")
                 if not await history.record_or_put_back(request, session, "place", p, before, after, bulk_id):
