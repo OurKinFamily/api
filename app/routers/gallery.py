@@ -9,7 +9,7 @@ Sort:    actual capture timestamp DESC
 
 import os
 import json
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -62,12 +62,21 @@ CONFIDENCE_SETS = {
 
 
 
+async def _spot_names(spot: Optional[str]) -> list[str] | None:
+    if not spot:
+        return None
+    from app.routers.lookup import spot_names
+    async with get_session() as session:
+        return await spot_names(session, spot)
+
+
 def build_media_filters(
     *, min_confidence="all", confidence=None, include_hidden=False, only_hidden=False,
     year_from=None, year_to=None, ts_from=None, ts_to=None,
     media_type="all", person_ids=None, undated=False, gps="both",
     camera_model=None, unassigned_faces=False, favorited_by=None, scope=("", {}),
-    circle_id=None,
+    circle_id=None, city=None, state=None, spot=None, place=None,
+    date_from=None, date_to=None,
 ):
     """The gallery's WHERE clause, shared by every endpoint that lists media.
 
@@ -119,6 +128,15 @@ def build_media_filters(
     if effective_to is not None:
         conditions.append("p.timestamp < $ts_to")
         params["ts_to"] = effective_to
+    # The gallery's date filter: whole days, both ends included. Kept apart
+    # from ts_from / ts_to, which the timeline uses to load one month at a
+    # time — the two narrow together. Undated media falls out, having no date.
+    if date_from:
+        conditions.append("p.timestamp >= $date_from")
+        params["date_from"] = date_from
+    if date_to:
+        conditions.append("p.timestamp < $date_to_next")
+        params["date_to_next"] = (date.fromisoformat(date_to) + timedelta(days=1)).isoformat()
     if media_type == "photo":
         conditions.append("p:Photo")
     elif media_type == "video":
@@ -129,6 +147,23 @@ def build_media_filters(
     elif gps == "none":
         conditions.append("p.latitude IS NULL")
     # "both" (or anything else) = no GPS condition.
+    # A town or a whole state, picked in the header search. The reverse-
+    # geocoded location_city / location_state (two-letter), ~159k carry them.
+    if city:
+        conditions.append("p.location_city = $place_city")
+        params["place_city"] = city
+    if state:
+        conditions.append("p.location_state = $place_state")
+        params["place_state"] = state
+    # A spot tagged by hand ("Sandown house"), however its name was spelled.
+    # A named place (:Place): the photos linked AT it (app.services.places).
+    if place:
+        conditions.append("EXISTS { (p)-[:AT]->(:Place {id: $place_id}) }")
+        params["place_id"] = place
+    # `spot` is the list of its spellings (lookup.spot_names).
+    if spot:
+        conditions.append("p.place_name IN $spot_names")
+        params["spot_names"] = spot
     if camera_model:
         conditions.append("p.camera_model = $camera_model")
         params["camera_model"] = camera_model
@@ -241,6 +276,12 @@ async def list_media(
     unassigned_faces: bool        = Query(default=False),      # only media with detected-but-unassigned faces
     favorites:      bool          = Query(default=False),      # only the signed-in person's favourites
     favorites_of:   Optional[str] = Query(default=None),       # only this person's favorites
+    city:           Optional[str] = Query(default=None, max_length=120),  # location_city
+    state:          Optional[str] = Query(default=None, max_length=8),    # location_state, "TX"
+    spot:           Optional[str] = Query(default=None, max_length=200),  # a place_name tag
+    place:          Optional[str] = Query(default=None, max_length=64),   # a :Place id
+    date_from:      Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    date_to:        Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     request:        Request       = None,
 ):
     favorited_by = await _favoriting_person(request, favorites, favorites_of)
@@ -256,6 +297,8 @@ async def list_media(
         person_ids=person_ids, undated=undated, gps=gps,
         camera_model=camera_model, unassigned_faces=unassigned_faces,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
+        city=city, state=state, spot=await _spot_names(spot), place=place,
+        date_from=date_from, date_to=date_to,
     )
     params: dict = {"offset": offset, "limit": limit, **filter_params}
 
@@ -341,6 +384,12 @@ async def media_counts(
     camera_model:   Optional[str] = Query(default=None),
     favorites:      bool          = Query(default=False),
     favorites_of:   Optional[str] = Query(default=None),
+    city:           Optional[str] = Query(default=None, max_length=120),
+    state:          Optional[str] = Query(default=None, max_length=8),
+    spot:           Optional[str] = Query(default=None, max_length=200),
+    place:          Optional[str] = Query(default=None, max_length=64),
+    date_from:      Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    date_to:        Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     request:        Request       = None,
 ):
     """How many media items fall in each date bucket, newest first.
@@ -372,6 +421,8 @@ async def media_counts(
         include_hidden=include_hidden, only_hidden=only_hidden, media_type=media_type,
         person_ids=person_ids, gps=gps, camera_model=camera_model,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
+        city=city, state=state, spot=await _spot_names(spot), place=place,
+        date_from=date_from, date_to=date_to,
     )
     # Undated media has no bucket to live in; the grid shows it in its own
     # section, so exclude it here rather than inventing a date.
@@ -528,7 +579,8 @@ class LocationBody(BaseModel):
         return v
 
 
-def _write_sidecar_location(sidecar: Path, lat: float, lon: float, place_name: Optional[str]) -> None:
+def _write_sidecar_location(sidecar: Path, lat: float, lon: float, place_name: Optional[str],
+                            city: Optional[str] = None) -> None:
     """Set location.primary (+ optional geolocation.city) in the .json sidecar,
     matching the shape /gallery/detail reads (results[0].metadata or metadata)."""
     data = json.loads(sidecar.read_text()) if sidecar.exists() else {}
@@ -552,8 +604,13 @@ def _write_sidecar_location(sidecar: Path, lat: float, lon: float, place_name: O
         "source": "manual",
         "sourceDetails": "Manually set in app",
     }
+    # The town under geolocation.city, the spot's own name beside it.
+    if city:
+        _dict_at(loc, "geolocation")["city"] = city
     if place_name:
-        _dict_at(loc, "geolocation")["city"] = place_name
+        loc["place_name"] = place_name
+    else:
+        loc.pop("place_name", None)
     sidecar.write_text(json.dumps(data, indent=2))
 
 
@@ -583,12 +640,46 @@ def _write_exif_gps(full_path: Path, lat: float, lon: float) -> bool:
         return False
 
 
-async def _apply_location(session, path: str, lat: float, lon: float, place_name: Optional[str]) -> dict:
+# How far to look for a neighbour that already knows its town (~3 km).
+_TOWN_REACH = 0.03
+
+
+async def town_near(session, lat: float, lon: float) -> tuple[str | None, str | None]:
+    """The town and state of the nearest photograph that was geocoded (not
+    set by hand), within about 3 km — offline, from what the archive knows."""
+    rec = await (await session.run(
+        """
+        MATCH (n:Media)
+        WHERE n.latitude > $lat - $r AND n.latitude < $lat + $r
+          AND n.longitude > $lon - $r AND n.longitude < $lon + $r
+          AND n.location_city IS NOT NULL AND coalesce(n.location_source, '') <> 'manual'
+        WITH n ORDER BY (n.latitude - $lat) ^ 2 + (n.longitude - $lon) ^ 2 LIMIT 1
+        RETURN n.location_city AS city, n.location_state AS state
+        """, lat=lat, lon=lon, r=_TOWN_REACH)).single()
+    return (rec.get("city"), rec.get("state")) if rec else (None, None)
+
+
+async def _apply_location(session, path: str, lat: float, lon: float, place_name: Optional[str],
+                          towns: dict | None = None) -> dict:
     """Trickle one file's GPS to graph + sidecar + EXIF. Shared by the single
-    and bulk endpoints. Returns a per-item result dict (never raises)."""
+    and bulk endpoints. Returns a per-item result dict (never raises).
+
+    A place's name ("sandown-nh-house", "Grammy's") is its own field,
+    place_name. Until 2026-12-08 it was written over location_city, which
+    took the photo out of its town for the header search and the gallery's
+    place filter. The town now comes from the nearest geocoded neighbour;
+    with none near, the town it had stays. `towns` caches that per spot
+    across a bulk edit."""
     full_path = settings.photos_root / path
     if not full_path.exists():
         return {"path": path, "ok": False, "error": "file not found"}
+    spot = (round(lat, 4), round(lon, 4))
+    if towns is not None and spot in towns:
+        city, state = towns[spot]
+    else:
+        city, state = await town_near(session, lat, lon)
+        if towns is not None:
+            towns[spot] = (city, state)
     result = await session.run(
         """
         MATCH (m:Media {path: $path})
@@ -597,19 +688,23 @@ async def _apply_location(session, path: str, lat: float, lon: float, place_name
             m.latitude        = $lat,
             m.longitude       = $lon,
             m.location_source = 'manual',
-            m.location_city   = coalesce($place_name, m.location_city)
+            m.place_name      = $place_name,
+            m.location_city   = coalesce($city, m.location_city),
+            m.location_state  = CASE WHEN $city IS NULL THEN m.location_state ELSE $state END
         RETURN m.path AS path
         """,
-        path=path, lat=lat, lon=lon, place_name=place_name,
+        path=path, lat=lat, lon=lon, place_name=place_name, city=city, state=state,
     )
     if not await result.single():
         return {"path": path, "ok": False, "error": "node not found"}
+    from app.services.places import relink_photo
+    await relink_photo(session, path)   # which named places it is now at
 
     # Sidecar + EXIF — best-effort. Graph is the filter's source of truth, so a
     # sidecar/EXIF hiccup doesn't fail the item.
     sidecar_ok = False
     try:
-        _write_sidecar_location(Path(str(full_path) + ".json"), lat, lon, place_name)
+        _write_sidecar_location(Path(str(full_path) + ".json"), lat, lon, place_name, city)
         sidecar_ok = True
     except Exception as e:
         log.warning(f"sidecar location write failed for {path}: {e}")
@@ -713,10 +808,11 @@ async def bulk_set_location(request: Request, body: BulkLocationBody):
     import uuid
     bulk_id = uuid.uuid4().hex[:12]
     results = []
+    towns: dict = {}   # one neighbour lookup per spot, not per photo
     async with get_session() as session:
         for p in body.paths:
             before = await history.read(session, p, "place")
-            res = await _apply_location(session, p, body.latitude, body.longitude, body.place_name)
+            res = await _apply_location(session, p, body.latitude, body.longitude, body.place_name, towns)
             if res["ok"]:
                 after = await history.read(session, p, "place")
                 if not await history.record_or_put_back(request, session, "place", p, before, after, bulk_id):

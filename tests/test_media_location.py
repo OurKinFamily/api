@@ -18,11 +18,14 @@ from app.routers.gallery import _write_sidecar_location
 class TestSidecarWriter:
     def test_creates_primary_block_when_sidecar_missing(self, tmp_path):
         sc = tmp_path / "x.jpg.json"
-        _write_sidecar_location(sc, 42.8, -71.1, "Plaistow")
+        _write_sidecar_location(sc, 42.8, -71.1, "timberlane", "Plaistow")
         meta = json.loads(sc.read_text())["metadata"]
         assert meta["location"]["primary"]["latitude"] == 42.8
         assert meta["location"]["primary"]["source"] == "manual"
+        # The town and the spot's own name go in different places (they used
+        # to share geolocation.city, which put "timberlane" in as the town).
         assert meta["location"]["geolocation"]["city"] == "Plaistow"
+        assert meta["location"]["place_name"] == "timberlane"
 
     def test_handles_present_but_null_location_key(self, tmp_path):
         # regression: a sidecar with "location": null made setdefault return

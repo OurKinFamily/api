@@ -48,6 +48,10 @@ class Person(BaseModel):
     avatar: Optional[str] = None
     cover_image: Optional[str] = None
     cover_position: Optional[str] = None  # 'fit' (default) | 'top' | 'center' | 'bottom'
+    # Their handwriting, cut from a record: transparent PNGs, one drawn in
+    # white for dark backgrounds (the page hero) and one in black for light.
+    signature_light: Optional[str] = None
+    signature_dark: Optional[str] = None
     # How many media items this person appears in. Already counted to order the
     # list; returning it saves the client asking 523 separate questions.
     photo_count: Optional[int] = None

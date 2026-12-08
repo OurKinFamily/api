@@ -29,3 +29,16 @@ async def get_points(request: Request,
     else:   # the right town, not the right house
         points = [[coarse(r["lat"]), coarse(r["lng"]), r["path"]] for r in records]
     return {"points": points}
+
+
+@router.get("/named/{place_id}", dependencies=[require("CAN_VIEW_PHOTOS")])
+async def named_place(place_id: str):
+    """A named place's name, for the gallery's chip. Not its coordinates: a
+    place is often a home, and the chip only needs to say which."""
+    from fastapi import HTTPException
+    async with get_session() as session:
+        rec = await (await session.run(
+            "MATCH (pl:Place {id: $id}) RETURN pl.id AS id, pl.name AS name", id=place_id)).single()
+    if not rec:
+        raise HTTPException(404, "Place not found")
+    return dict(rec)

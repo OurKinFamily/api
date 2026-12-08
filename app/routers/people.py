@@ -46,6 +46,11 @@ class AvatarSet(BaseModel):
     crop_path: str
 
 
+class SignatureSet(BaseModel):
+    light: str | None = None   # white ink, for dark backgrounds; null clears
+    dark:  str | None = None   # black ink, for light backgrounds; null clears
+
+
 class CoverSet(BaseModel):
     photo_path: str | None = None  # null = clear cover, fall back to random
     position:   str | None = None  # 'top' | 'center' | 'bottom' (default center)
@@ -668,6 +673,32 @@ async def set_cover(person_id: str, body: CoverSet, request: Request):
             position=body.position,
             **_ctx(request),
         ).info("cover updated")
+
+
+@router.put("/{person_id}/signature", status_code=204, dependencies=[require("CAN_SET_SIGNATURE")])
+async def set_signature(person_id: str, body: SignatureSet, request: Request):
+    """Set (or clear, with nulls) the person's signature: paths to two
+    transparent PNGs of their own handwriting, white ink and black."""
+    scope = {"kind": "props", "person": person_id, "keys": ["signature_light", "signature_dark"]}
+    async with get_session() as session:
+        before = await person_history.snapshot(session, scope)
+        result = await session.run(
+            "MATCH (p:Person {id: $id}) SET p.signature_light = $light, p.signature_dark = $dark RETURN p",
+            id=person_id, light=body.light, dark=body.dark,
+        )
+        record = await result.single()
+        if not record:
+            raise HTTPException(status_code=404, detail="Person not found")
+        after = await person_history.snapshot(session, scope)
+    await person_history.record(request, person_id, "signature", scope, before, after,
+                                name=record["p"].get("name"))
+    logger.bind(
+        event="person.signature_updated",
+        person_id=person_id,
+        light=body.light,
+        dark=body.dark,
+        **_ctx(request),
+    ).info("signature updated")
 
 
 class BiographyBody(BaseModel):

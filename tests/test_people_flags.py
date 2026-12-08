@@ -49,6 +49,7 @@ CHANGES = [
     ("DELETE", "/people/p9/connections/p8", None, "CAN_EDIT_CONNECTIONS"),
     ("PUT", "/people/p9/avatar", {"crop_path": "x.jpg"}, "CAN_SET_PORTRAIT"),
     ("PUT", "/people/p9/cover", {"photo_path": "x.jpg"}, "CAN_SET_COVER"),
+    ("PUT", "/people/p9/signature", {"light": "x.png"}, "CAN_SET_SIGNATURE"),
     ("PUT", "/people/p9/biography", {"biography": "x"}, "CAN_EDIT_BIOGRAPHIES"),
     ("POST", "/people/p9/photos", {"photo_path": "x.jpg"}, "CAN_TAG_FACES"),
 ]

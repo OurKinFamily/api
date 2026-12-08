@@ -314,11 +314,11 @@ async def test_with_faces_they_come_back(detail, monkeypatch):
     assert d["people"][0]["name"] == "Cayce" and d["face_count"] == 3
 
 
-# ── CAN_SEARCH ─────────────────────────────────────────────────────────────
+# ── The old LLM search (removed 2026-12-08) ───────────────────────────────
 
-async def test_without_search_the_question_is_refused(monkeypatch):
-    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all"})
+async def test_the_old_question_endpoint_is_gone(monkeypatch):
+    _as(monkeypatch, {"CAN_VIEW_PHOTOS": "all", "CAN_SEARCH": "all"})
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t",
                            cookies={"ourkin_session": "x"}) as c:
         r = await c.post("/search", json={"q": "Henry at the lake"})
-    assert r.status_code == 403
+    assert r.status_code in (403, 404, 405)
