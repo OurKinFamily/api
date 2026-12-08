@@ -131,6 +131,9 @@ def _item_from_node(d: dict) -> dict:
         "content_date": d.get("content_date"),
         "content_date_precision": d.get("content_date_precision"),
         "content_date_explanation": d.get("content_date_explanation"),
+        # "low" when the date is a guess (a re-saved screenshot's filename, say):
+        # the page keeps it, the tile leaves it off.
+        "content_date_confidence": d.get("content_date_confidence"),
         "context_type": d.get("context_type"),
         "context_subject": d.get("title"),
         "context_notes": d.get("notes"),
