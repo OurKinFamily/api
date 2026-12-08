@@ -26,7 +26,7 @@ WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 # stay open to any logged-in family member. Matched against the path the app sees
 # (the `/api` prefix is stripped before it reaches here). Keep this list tiny and
 # obviously-read-only.
-READ_ONLY_WRITE_PATHS = {"/search", "/api/search"}
+READ_ONLY_WRITE_PATHS: set[str] = set()   # was /search (the LLM search, removed 2026-12-08)
 
 # Signing in can't require being signed in. These write endpoints are open to
 # anyone; each one does its own checking (a valid token, a password, a rate
