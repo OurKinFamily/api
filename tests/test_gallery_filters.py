@@ -81,3 +81,31 @@ class TestUnassignedFacesFilter:
     async def test_off_by_default(self, monkeypatch):
         cypher, _ = await _call(monkeypatch, "")
         assert "face_count" not in cypher
+
+
+@pytest.mark.asyncio
+class TestPlaceFilter:
+    """A town or a state picked in the header search."""
+
+    async def test_town_and_state(self, monkeypatch):
+        cypher, seen = await _call(monkeypatch, "city=Austin&state=TX")
+        assert "p.location_city = $place_city" in cypher
+        assert "p.location_state = $place_state" in cypher
+        assert any(kw.get("place_city") == "Austin" and kw.get("place_state") == "TX" for _, kw in seen)
+
+    async def test_a_whole_state(self, monkeypatch):
+        cypher, _ = await _call(monkeypatch, "state=TX")
+        assert "p.location_state = $place_state" in cypher
+        assert "location_city" not in cypher
+
+    async def test_counts_filter_the_same_way(self, monkeypatch):
+        seen: list = []
+        monkeypatch.setattr("app.routers.gallery.get_session", _capture(seen))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r = await client.get("/gallery/counts?city=Salem&state=NH")
+        assert r.status_code == 200
+        assert any("p.location_city = $place_city" in c for c, _ in seen)
+
+    async def test_absent_place_adds_no_predicate(self, monkeypatch):
+        cypher, _ = await _call(monkeypatch, "")
+        assert "location_city" not in cypher and "location_state" not in cypher

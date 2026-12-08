@@ -14,17 +14,12 @@ from fastapi import APIRouter, Query, Request
 
 from app.auth.scope import people_where, photo_where, scope_people
 from app.db.neo4j import get_session
-from app.deps import can, coarse, is_admin_request, require
+from app.deps import can, is_admin_request, require
 from app.routers.albums import _current_user_id, _owner, _scope, _visible_where
 from app.routers.groups import _listed_where
 from app.routers.heritage import _VISIBLE, _me_pid
 
 router = APIRouter(prefix="/lookup", tags=["lookup"])
-
-# Generated albums are named "<Town>, <ST> — <Month Year>" or "<Holiday> —
-# <Town>, <ST>"; whichever half looks like a town is a place.
-_TOWN = "[^,—]+, [A-Z]{2}"
-
 
 def word_prefix(q: str) -> str:
     """A Neo4j (Java) regex, run against a lower-cased value: some word in it
@@ -77,41 +72,63 @@ def _person_note(r: dict, rx: re.Pattern) -> str | None:
     return None
 
 
-async def _places(session, request, p: dict, per: int, albums_scope: str | None) -> dict:
+US_STATES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
+    "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "DC": "Washington, D.C.",
+    "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois",
+    "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan",
+    "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri", "MT": "Montana",
+    "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey",
+    "NM": "New Mexico", "NY": "New York", "NC": "North Carolina", "ND": "North Dakota",
+    "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania", "PR": "Puerto Rico",
+    "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee",
+    "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+    "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
+}
+
+
+def _photos(n: int) -> str:
+    return f"{n:,} photo{'' if n == 1 else 's'}"
+
+
+def match_places(rows: list, rx: re.Pattern, ql: str) -> list:
+    """Towns and whole states that match, from [{city, state, photos}].
+
+    A state matches on its name or its two letters ("tex", "tx"), so typing a
+    state finds it as well as its towns. Biggest first among equals, so the
+    state — holding all its towns — leads them."""
+    found, states = [], {}
+    for r in rows:
+        if r["state"]:
+            states[r["state"]] = states.get(r["state"], 0) + r["photos"]
+        name = r["city"] + (f", {r['state']}" if r["state"] else "")
+        if rx.search(name.lower()):
+            found.append({"title": name, "city": r["city"], "state": r["state"], "photos": r["photos"]})
+    for st, n in states.items():
+        name = US_STATES.get(st, st)
+        if rx.search(name.lower()) or st.lower() == ql:
+            found.append({"title": name, "city": None, "state": st, "photos": n, "is_state": True})
+    found.sort(key=lambda t: (not t["title"].lower().startswith(ql), -t["photos"], t["title"]))
+    return found
+
+
+async def _places(session, request, p: dict, per: int, rx_py: re.Pattern) -> dict:
+    """Towns photographs were taken in (the reverse-geocoded location_city /
+    location_state), and the states they add up to. A pick opens the gallery
+    narrowed to it. Fewer than 500 town rows, so they are matched here."""
     pc, pp = photo_where(request, "m")
-    towns = await (await session.run(
+    rows = await (await session.run(
         f"""
-        MATCH (m:Media) WHERE m.city IS NOT NULL AND NOT m:Deleted {"AND " + pc if pc else ""}
-        WITH m, m.city + coalesce(', ' + m.state, '') AS name
-        WHERE toLower(name) =~ $rx
-        RETURN name, count(m) AS photos, avg(m.latitude) AS lat, avg(m.longitude) AS lng
-        """, **p, **pp)).data()
-    found = {t["name"]: {**t, "albums": 0} for t in towns}
-    if albums_scope:
-        rows = await (await session.run(
-            f"""
-            MATCH (a:Album) WHERE a.name CONTAINS ' — ' AND {_visible_where(request, albums_scope)}
-            WITH a, [part IN split(a.name, ' — ') WHERE part =~ $town][0] AS name
-            WHERE name IS NOT NULL AND toLower(name) =~ $rx
-            OPTIONAL MATCH (a)-[:CONTAINS]->(m:Media) WHERE m.latitude IS NOT NULL
-            RETURN name, count(DISTINCT a) AS albums, avg(m.latitude) AS lat, avg(m.longitude) AS lng
-            """, **p, town=_TOWN, uid=await _current_user_id(request))).data()
-        for r in rows:
-            t = found.setdefault(r["name"], {"name": r["name"], "photos": 0, "lat": r["lat"], "lng": r["lng"]})
-            t["albums"] = r["albums"]
-            if t["lat"] is None:
-                t["lat"], t["lng"] = r["lat"], r["lng"]
-    ql = p["ql"]
-    ordered = sorted(found.values(), key=lambda t: (not t["name"].lower().startswith(ql),
-                                                    -(t["photos"] + t["albums"]), t["name"]))
-    items = []
-    for t in ordered[:per]:
-        bits = [f"{t['photos']} photos" if t["photos"] else None,
-                f"{t['albums']} albums" if t["albums"] else None]
-        items.append({"id": t["name"], "title": t["name"],
-                      "subtitle": " · ".join(b for b in bits if b) or None,
-                      "lat": coarse(t["lat"]), "lng": coarse(t["lng"])})
-    return {"key": "places", "total": len(ordered), "items": items}
+        MATCH (m:Media) WHERE m.location_city IS NOT NULL {"AND " + pc if pc else ""}
+        RETURN m.location_city AS city, m.location_state AS state, count(m) AS photos
+        """, **pp)).data()
+    hits = match_places(rows, rx_py, p["ql"])
+    items = [{"id": f"{h['city'] or ''}|{h['state'] or ''}", "title": h["title"],
+              "city": h["city"], "state": h["state"],
+              "subtitle": ("State · " if h.get("is_state") else "") + _photos(h["photos"])}
+             for h in hits[:per]]
+    return {"key": "places", "total": len(hits), "items": items}
 
 
 async def _albums(session, request, p: dict, per: int, scope: str) -> dict:
@@ -183,8 +200,8 @@ async def lookup(request: Request, q: str = Query(min_length=1, max_length=80),
     async with get_session() as s:
         if can(request, "CAN_VIEW_PEOPLE"):
             groups.append(await _people(s, request, p, per, rx_py))
-        if can(request, "CAN_VIEW_MAP"):
-            groups.append(await _places(s, request, p, per, albums_scope))
+        if can(request, "CAN_VIEW_PHOTOS"):   # a town opens the gallery
+            groups.append(await _places(s, request, p, per, rx_py))
         if albums_scope:
             groups.append(await _albums(s, request, p, per, albums_scope))
         if can(request, "CAN_VIEW_COLLECTIONS"):

@@ -67,7 +67,7 @@ def build_media_filters(
     year_from=None, year_to=None, ts_from=None, ts_to=None,
     media_type="all", person_ids=None, undated=False, gps="both",
     camera_model=None, unassigned_faces=False, favorited_by=None, scope=("", {}),
-    circle_id=None,
+    circle_id=None, city=None, state=None,
 ):
     """The gallery's WHERE clause, shared by every endpoint that lists media.
 
@@ -129,6 +129,14 @@ def build_media_filters(
     elif gps == "none":
         conditions.append("p.latitude IS NULL")
     # "both" (or anything else) = no GPS condition.
+    # A town or a whole state, picked in the header search. The reverse-
+    # geocoded location_city / location_state (two-letter), ~159k carry them.
+    if city:
+        conditions.append("p.location_city = $place_city")
+        params["place_city"] = city
+    if state:
+        conditions.append("p.location_state = $place_state")
+        params["place_state"] = state
     if camera_model:
         conditions.append("p.camera_model = $camera_model")
         params["camera_model"] = camera_model
@@ -241,6 +249,8 @@ async def list_media(
     unassigned_faces: bool        = Query(default=False),      # only media with detected-but-unassigned faces
     favorites:      bool          = Query(default=False),      # only the signed-in person's favourites
     favorites_of:   Optional[str] = Query(default=None),       # only this person's favorites
+    city:           Optional[str] = Query(default=None, max_length=120),  # location_city
+    state:          Optional[str] = Query(default=None, max_length=8),    # location_state, "TX"
     request:        Request       = None,
 ):
     favorited_by = await _favoriting_person(request, favorites, favorites_of)
@@ -256,6 +266,7 @@ async def list_media(
         person_ids=person_ids, undated=undated, gps=gps,
         camera_model=camera_model, unassigned_faces=unassigned_faces,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
+        city=city, state=state,
     )
     params: dict = {"offset": offset, "limit": limit, **filter_params}
 
@@ -341,6 +352,8 @@ async def media_counts(
     camera_model:   Optional[str] = Query(default=None),
     favorites:      bool          = Query(default=False),
     favorites_of:   Optional[str] = Query(default=None),
+    city:           Optional[str] = Query(default=None, max_length=120),
+    state:          Optional[str] = Query(default=None, max_length=8),
     request:        Request       = None,
 ):
     """How many media items fall in each date bucket, newest first.
@@ -372,6 +385,7 @@ async def media_counts(
         include_hidden=include_hidden, only_hidden=only_hidden, media_type=media_type,
         person_ids=person_ids, gps=gps, camera_model=camera_model,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
+        city=city, state=state,
     )
     # Undated media has no bucket to live in; the grid shows it in its own
     # section, so exclude it here rather than inventing a date.

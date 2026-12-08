@@ -76,7 +76,7 @@ async def test_each_kind_only_for_those_who_can_open_it(monkeypatch, kinds):
 
 
 async def test_everything_in_menu_order(monkeypatch, kinds):
-    _as(monkeypatch, {"CAN_SEARCH": None, "CAN_VIEW_PEOPLE": "all", "CAN_VIEW_MAP": None,
+    _as(monkeypatch, {"CAN_SEARCH": None, "CAN_VIEW_PEOPLE": "all", "CAN_VIEW_PHOTOS": None,
                       "CAN_VIEW_ALBUMS": "all", "CAN_VIEW_COLLECTIONS": None,
                       "CAN_VIEW_CIRCLES": "member"})
     await _get("/lookup?q=%20aust%20")
@@ -104,3 +104,29 @@ def _rx(q):
 ])
 def test_what_shows_under_a_name(person, q, note):
     assert lookup._person_note(person, _rx(q)) == note
+
+
+ROWS = [
+    {"city": "Austin", "state": "TX", "photos": 14029},
+    {"city": "Pflugerville", "state": "TX", "photos": 2356},
+    {"city": "Austin", "state": None, "photos": 1},
+    {"city": "Salem", "state": "NH", "photos": 1252},
+]
+
+
+def _titles(q):
+    return [h["title"] for h in lookup.match_places(ROWS, _rx(q), q)]
+
+
+def test_a_state_is_found_by_its_name_and_leads_its_towns():
+    assert _titles("tex") == ["Texas"]
+    assert _titles("tx") == ["Texas", "Austin, TX", "Pflugerville, TX"]
+
+
+def test_a_state_adds_up_its_towns():
+    texas = next(h for h in lookup.match_places(ROWS, _rx("tex"), "tex"))
+    assert texas["photos"] == 14029 + 2356 and texas["state"] == "TX" and texas["city"] is None
+
+
+def test_towns_with_no_state_are_still_towns():
+    assert _titles("aust") == ["Austin, TX", "Austin"]
