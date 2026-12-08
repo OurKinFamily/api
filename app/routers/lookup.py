@@ -186,6 +186,59 @@ async def _groups(session, request, p: dict, per: int, scope: str) -> dict:
     return {"key": "groups", "total": rec["total"], "items": items}
 
 
+# ── A few photographs beside each row ─────────────────────────────────────────
+# Only for the rows shown (a handful), each from a bounded pool so a person in
+# 10,000 photographs costs no more than one in forty: the first POOL found,
+# shuffled, four kept. Random enough to feel alive; cheap enough to ask per keystroke.
+
+SAMPLES = 4
+POOL = 300
+
+# Per kind: how to reach a row's photographs from `row` (bound by UNWIND).
+_SAMPLE_FROM = {
+    "people": "MATCH (:Person {id: row.id})-[:APPEARS_IN]->(m:Photo)",
+    "albums": "MATCH (:Album {id: row.id})-[:CONTAINS]->(m:Photo)",
+    "groups": "MATCH (:Group {id: row.id})<-[:MEMBER_OF]-(:Person)-[:APPEARS_IN]->(m:Photo)",
+    "places": "MATCH (m:Photo) WHERE (row.city IS NULL OR m.location_city = row.city) "
+              "AND CASE WHEN row.state IS NULL THEN m.location_state IS NULL "
+              "ELSE m.location_state = row.state END WITH m",
+    # Scrapbook pages, not photographs: no photo scope, but no clips either.
+    "scrapbooks": "MATCH (:Collection {id: row.id})<-[:PART_OF*0..]-(:Collection)-[:CONTAINS]->(m:Media) "
+                  "WHERE NOT m:Video AND NOT m:Audio WITH m",
+}
+
+
+async def add_samples(session, request, group: dict) -> None:
+    """Give each item in `group` up to SAMPLES photo paths, as `samples`."""
+    key, items = group["key"], group["items"]
+    if not items or key not in _SAMPLE_FROM:
+        return
+    is_pages = key == "scrapbooks"
+    if not is_pages and not can(request, "CAN_VIEW_PHOTOS"):
+        return
+    cond, params = ("", {}) if is_pages else photo_where(request, "m")
+    where = [] if is_pages else ["coalesce(m.hidden, false) = false"]
+    if cond:
+        where.append(cond)
+    # Every head ends in a MATCH or a `WITH m`, so a WHERE can follow either.
+    filt = (" WHERE " + " AND ".join(where)) if where else ""
+    q = f"""
+        UNWIND $rows AS row
+        CALL {{
+          WITH row
+          {_SAMPLE_FROM[key]}{filt}
+          WITH m LIMIT {POOL}
+          WITH m ORDER BY rand() LIMIT {SAMPLES}
+          RETURN collect(m.path) AS paths
+        }}
+        RETURN row.i AS i, paths
+    """
+    rows = [{"i": n, "id": it.get("id"), "city": it.get("city"), "state": it.get("state")}
+            for n, it in enumerate(items)]
+    for r in await (await session.run(q, rows=rows, **params)).data():
+        items[r["i"]]["samples"] = r["paths"]
+
+
 @router.get("", dependencies=[require("CAN_SEARCH")])
 async def lookup(request: Request, q: str = Query(min_length=1, max_length=80),
                  per: int = Query(default=4, ge=1, le=20)):
@@ -208,4 +261,6 @@ async def lookup(request: Request, q: str = Query(min_length=1, max_length=80),
             groups.append(await _scrapbooks(s, request, p, per))
         if circles_scope:
             groups.append(await _groups(s, request, p, per, circles_scope))
+        for g in groups:
+            await add_samples(s, request, g)
     return {"q": q, "groups": groups}

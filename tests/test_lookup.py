@@ -130,3 +130,52 @@ def test_a_state_adds_up_its_towns():
 
 def test_towns_with_no_state_are_still_towns():
     assert _titles("aust") == ["Austin, TX", "Austin"]
+
+
+class _Req:
+    def __init__(self, ents):
+        self.state = type("S", (), {"user": {"id": "u1", "is_owner": False, "person_id": "p1",
+                                              "grants": {"everything"}, "entitlements": ents}})()
+        self.headers = {}
+
+
+class _Session:
+    """Answers the samples query with two paths for every row it was given."""
+    def __init__(self):
+        self.asked = []
+
+    async def run(self, q, **kw):
+        self.asked.append((q, kw))
+        rows = [{"i": r["i"], "paths": ["a.jpg", "b.jpg"]} for r in kw["rows"]]
+        return type("R", (), {"data": lambda self: _done(rows)})()
+
+
+async def _done(v):
+    return v
+
+
+async def test_rows_get_a_few_photographs():
+    s, group = _Session(), {"key": "albums", "items": [{"id": "a1"}, {"id": "a2"}]}
+    await lookup.add_samples(s, _Req({"CAN_VIEW_PHOTOS": "all"}), group)
+    assert [i["samples"] for i in group["items"]] == [["a.jpg", "b.jpg"]] * 2
+    q = s.asked[0][0]
+    assert "m.hidden" in q and f"LIMIT {lookup.SAMPLES}" in q
+
+
+async def test_no_photographs_for_someone_who_cannot_see_them():
+    s, group = _Session(), {"key": "people", "items": [{"id": "p1"}]}
+    await lookup.add_samples(s, _Req({}), group)
+    assert s.asked == [] and "samples" not in group["items"][0]
+
+
+async def test_scrapbook_pages_need_no_photo_flag():
+    s, group = _Session(), {"key": "scrapbooks", "items": [{"id": "c1"}]}
+    await lookup.add_samples(s, _Req({}), group)
+    assert group["items"][0]["samples"] == ["a.jpg", "b.jpg"]
+    assert "m.hidden" not in s.asked[0][0]
+
+
+async def test_a_place_row_passes_its_town_and_state():
+    s, group = _Session(), {"key": "places", "items": [{"id": "x", "city": None, "state": "TX"}]}
+    await lookup.add_samples(s, _Req({"CAN_VIEW_PHOTOS": "all"}), group)
+    assert s.asked[0][1]["rows"] == [{"i": 0, "id": "x", "city": None, "state": "TX"}]
