@@ -83,7 +83,7 @@ ENTITLED_WRITE_PATTERNS = (
     ("PATCH", re.compile(r"^/people/[^/]+$")),                                  # CAN_EDIT_PEOPLE
     ("POST", re.compile(r"^/people/[^/]+/(relationships|connections|photos|faces)$")),
     ("DELETE", re.compile(r"^/people/[^/]+/(relationships|connections/[^/]+)$")),
-    ("PUT", re.compile(r"^/people/[^/]+/(avatar|cover|biography)$")),
+    ("PUT", re.compile(r"^/people/[^/]+/(avatar|cover|signature|biography)$")),
     # Life facts: CAN_ADD_FACTS / CAN_EDIT_FACTS / CAN_DELETE_FACTS (app/routers/facts.py).
     ("POST", re.compile(r"^/people/[^/]+/facts$")),
     ("PATCH", re.compile(r"^/people/[^/]+/facts/[^/]+$")), ("DELETE", re.compile(r"^/people/[^/]+/facts/[^/]+$")),
