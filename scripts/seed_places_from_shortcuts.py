@@ -37,6 +37,7 @@ NAMES = {
     "sandown-house": ("156 North Road - Sandown House", ["Sandown house"]),
     "timberlane": ("Timberlane Regional High School", ["Timberlane Regional High School"]),
     "capital-one-hq": ("Capital One HQ", []),
+    "mr-mikes": ("Mr Mike's", ["Mr Mikes"]),
 }
 # Shortcuts this close together are one place under two names.
 SAME_PLACE_M = 40
