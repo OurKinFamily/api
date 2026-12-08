@@ -88,6 +88,52 @@ US_STATES = {
 }
 
 
+def spot_key(name: str) -> str:
+    """One tag however it was spelled: "sandown-nh-house", "Sandown NH house"
+    → "sandown nh house". SPOT_KEY is the same thing in Cypher."""
+    n = name.lower().replace("'", "").replace(",", "").replace("-", " ").replace("_", " ")
+    return " ".join(n.split())
+
+
+async def spot_names(session, spot: str) -> list[str]:
+    """Every spelling of a tag in the archive ("Sandown house" → also
+    "sandown-house"), for an indexed `place_name IN $names`."""
+    want = spot_key(spot)
+    rows = await (await session.run(
+        "MATCH (m:Media) WHERE m.place_name IS NOT NULL RETURN DISTINCT m.place_name AS n")).data()
+    return [r["n"] for r in rows if spot_key(r["n"]) == want] or [spot]
+
+
+def spot_title(variants: list[str]) -> str:
+    """How to show a tag: a spelling someone typed with care (capitals or
+    spaces) over a shortcut's slug; a slug alone is tidied up."""
+    careful = [v for v in variants if v != v.lower() or " " in v]
+    if careful:
+        return max(careful, key=lambda v: (v != v.lower(), len(v)))
+    return " ".join(w.upper() if w.upper() in US_STATES else w.capitalize()
+                    for w in spot_key(variants[0]).split())
+
+
+def match_spots(rows: list, rx: re.Pattern, towns: set[str] = frozenset()) -> list:
+    """Tags (place_name) that match, from [{name, photos}], one per spelling
+    family. A tag that is only a town's name ("Haverhill, MA") is left to the
+    town, which already holds those photos."""
+    fam: dict = {}
+    for r in rows:
+        key = spot_key(r["name"] or "")
+        if not key or key.startswith("unknown") or key in towns:
+            continue
+        f = fam.setdefault(key, {"variants": [], "photos": 0})
+        f["variants"].append(r["name"])
+        f["photos"] += r["photos"]
+    out = []
+    for key, f in fam.items():
+        title = spot_title(f["variants"])
+        if rx.search(title.lower()) or rx.search(key):
+            out.append({"title": title, "spot": key, "variants": f["variants"], "photos": f["photos"]})
+    return out
+
+
 def _photos(n: int) -> str:
     return f"{n:,} photo{'' if n == 1 else 's'}"
 
@@ -115,19 +161,33 @@ def match_places(rows: list, rx: re.Pattern, ql: str) -> list:
 
 async def _places(session, request, p: dict, per: int, rx_py: re.Pattern) -> dict:
     """Towns photographs were taken in (the reverse-geocoded location_city /
-    location_state), and the states they add up to. A pick opens the gallery
-    narrowed to it. Fewer than 500 town rows, so they are matched here."""
+    location_state), the states they add up to, and the spots they were
+    tagged with by hand (place_name: "Sandown house"). A pick narrows the
+    gallery. A few hundred rows each, so they are matched here."""
     pc, pp = photo_where(request, "m")
+    scope = f"AND {pc}" if pc else ""
     rows = await (await session.run(
         f"""
-        MATCH (m:Media) WHERE m.location_city IS NOT NULL {"AND " + pc if pc else ""}
+        MATCH (m:Media) WHERE m.location_city IS NOT NULL {scope}
         RETURN m.location_city AS city, m.location_state AS state, count(m) AS photos
         """, **pp)).data()
-    hits = match_places(rows, rx_py, p["ql"])
-    items = [{"id": f"{h['city'] or ''}|{h['state'] or ''}", "title": h["title"],
-              "city": h["city"], "state": h["state"],
-              "subtitle": ("State · " if h.get("is_state") else "") + _photos(h["photos"])}
-             for h in hits[:per]]
+    tags = await (await session.run(
+        f"""
+        MATCH (m:Media) WHERE m.place_name IS NOT NULL {scope}
+        RETURN m.place_name AS name, count(m) AS photos
+        """, **pp)).data()
+    ql = p["ql"]
+    towns = {spot_key(r["city"]) for r in rows} | \
+            {spot_key(f"{r['city']}, {r['state']}") for r in rows if r["state"]}
+    hits = match_places(rows, rx_py, ql) + match_spots(tags, rx_py, towns)
+    hits.sort(key=lambda t: (not t["title"].lower().startswith(ql), -t["photos"], t["title"]))
+    items = []
+    for h in hits[:per]:
+        kind = "Tagged spot · " if h.get("spot") else "State · " if h.get("is_state") else ""
+        items.append({"id": h.get("spot") or f"{h.get('city') or ''}|{h.get('state') or ''}",
+                      "title": h["title"], "city": h.get("city"), "state": h.get("state"),
+                      "spot": h.get("spot"), "variants": h.get("variants"),
+                      "subtitle": kind + _photos(h["photos"])})
     return {"key": "places", "total": len(hits), "items": items}
 
 
@@ -201,20 +261,33 @@ POOL = 300
 
 # Per kind: how to reach a row's photographs from `row` (bound by UNWIND).
 _SAMPLE_FROM = {
-    "people": "MATCH (:Person {id: row.id})-[:APPEARS_IN]->(m:Photo)",
-    "albums": "MATCH (:Album {id: row.id})-[:CONTAINS]->(m:Photo)",
-    "groups": "MATCH (:Group {id: row.id})<-[:MEMBER_OF]-(:Person)-[:APPEARS_IN]->(m:Photo)",
-    "places": "MATCH (m:Photo) WHERE (row.city IS NULL OR m.location_city = row.city) "
+    "people": "MATCH (:Person {id: row.id})-[:APPEARS_IN]->(m:Media) WHERE (m:Photo OR m:Video) WITH m",
+    "albums": "MATCH (:Album {id: row.id})-[:CONTAINS]->(m:Media) WHERE (m:Photo OR m:Video) WITH m",
+    "groups": "MATCH (:Group {id: row.id})<-[:MEMBER_OF]-(:Person)-[:APPEARS_IN]->(m:Media) "
+              "WHERE (m:Photo OR m:Video) WITH m",
+    # Two queries rather than one CASE, so each can use its index.
+    "towns": "MATCH (m:Media) WHERE m.location_city = row.city AND (m:Photo OR m:Video) "
               "AND CASE WHEN row.state IS NULL THEN m.location_state IS NULL "
               "ELSE m.location_state = row.state END WITH m",
+    "states": "MATCH (m:Media) WHERE m.location_state = row.state AND (m:Photo OR m:Video) WITH m",
+    "spots": "MATCH (m:Media) WHERE m.place_name IN row.variants AND (m:Photo OR m:Video) WITH m",
     # Scrapbook pages, not photographs: no photo scope, but no clips either.
     "scrapbooks": "MATCH (:Collection {id: row.id})<-[:PART_OF*0..]-(:Collection)-[:CONTAINS]->(m:Media) "
                   "WHERE NOT m:Video AND NOT m:Audio WITH m",
 }
 
 
+def _place_kind(item: dict) -> str:
+    return "spots" if item.get("spot") else "towns" if item.get("city") else "states"
+
+
 async def add_samples(session, request, group: dict) -> None:
     """Give each item in `group` up to SAMPLES photo paths, as `samples`."""
+    if group["key"] == "places":   # towns, states and spots each ask their own way
+        for kind in ("towns", "states", "spots"):
+            await add_samples(session, request, {"key": kind, "items": [
+                it for it in group["items"] if _place_kind(it) == kind]})
+        return
     key, items = group["key"], group["items"]
     if not items or key not in _SAMPLE_FROM:
         return
@@ -234,11 +307,13 @@ async def add_samples(session, request, group: dict) -> None:
           {_SAMPLE_FROM[key]}{filt}
           WITH m LIMIT {POOL}
           WITH m ORDER BY rand() LIMIT {SAMPLES}
-          RETURN collect(m.path) AS paths
+          // A clip is shown by its poster frame.
+          RETURN collect(CASE WHEN m:Video THEN m.path + '.poster.jpg' ELSE m.path END) AS paths
         }}
         RETURN row.i AS i, paths
     """
-    rows = [{"i": n, "id": it.get("id"), "city": it.get("city"), "state": it.get("state")}
+    rows = [{"i": n, "id": it.get("id"), "city": it.get("city"), "state": it.get("state"),
+             "spot": it.get("spot"), "variants": it.get("variants")}
             for n, it in enumerate(items)]
     for r in await (await session.run(q, rows=rows, **params)).data():
         items[r["i"]]["samples"] = r["paths"]
@@ -268,4 +343,6 @@ async def lookup(request: Request, q: str = Query(min_length=1, max_length=80),
             groups.append(await _groups(s, request, p, per, circles_scope))
         for g in groups:
             await add_samples(s, request, g)
+            for it in g["items"]:
+                it.pop("variants", None)   # spellings, for the samples query only
     return {"q": q, "groups": groups}

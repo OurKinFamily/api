@@ -62,12 +62,20 @@ CONFIDENCE_SETS = {
 
 
 
+async def _spot_names(spot: Optional[str]) -> list[str] | None:
+    if not spot:
+        return None
+    from app.routers.lookup import spot_names
+    async with get_session() as session:
+        return await spot_names(session, spot)
+
+
 def build_media_filters(
     *, min_confidence="all", confidence=None, include_hidden=False, only_hidden=False,
     year_from=None, year_to=None, ts_from=None, ts_to=None,
     media_type="all", person_ids=None, undated=False, gps="both",
     camera_model=None, unassigned_faces=False, favorited_by=None, scope=("", {}),
-    circle_id=None, city=None, state=None,
+    circle_id=None, city=None, state=None, spot=None,
 ):
     """The gallery's WHERE clause, shared by every endpoint that lists media.
 
@@ -137,6 +145,11 @@ def build_media_filters(
     if state:
         conditions.append("p.location_state = $place_state")
         params["place_state"] = state
+    # A spot tagged by hand ("Sandown house"), however its name was spelled.
+    # `spot` is the list of its spellings (lookup.spot_names).
+    if spot:
+        conditions.append("p.place_name IN $spot_names")
+        params["spot_names"] = spot
     if camera_model:
         conditions.append("p.camera_model = $camera_model")
         params["camera_model"] = camera_model
@@ -251,6 +264,7 @@ async def list_media(
     favorites_of:   Optional[str] = Query(default=None),       # only this person's favorites
     city:           Optional[str] = Query(default=None, max_length=120),  # location_city
     state:          Optional[str] = Query(default=None, max_length=8),    # location_state, "TX"
+    spot:           Optional[str] = Query(default=None, max_length=200),  # a place_name tag
     request:        Request       = None,
 ):
     favorited_by = await _favoriting_person(request, favorites, favorites_of)
@@ -266,7 +280,7 @@ async def list_media(
         person_ids=person_ids, undated=undated, gps=gps,
         camera_model=camera_model, unassigned_faces=unassigned_faces,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
-        city=city, state=state,
+        city=city, state=state, spot=await _spot_names(spot),
     )
     params: dict = {"offset": offset, "limit": limit, **filter_params}
 
@@ -354,6 +368,7 @@ async def media_counts(
     favorites_of:   Optional[str] = Query(default=None),
     city:           Optional[str] = Query(default=None, max_length=120),
     state:          Optional[str] = Query(default=None, max_length=8),
+    spot:           Optional[str] = Query(default=None, max_length=200),
     request:        Request       = None,
 ):
     """How many media items fall in each date bucket, newest first.
@@ -385,7 +400,7 @@ async def media_counts(
         include_hidden=include_hidden, only_hidden=only_hidden, media_type=media_type,
         person_ids=person_ids, gps=gps, camera_model=camera_model,
         scope=photo_where(request, "p"), circle_id=await _circle_ok(request, circle_id),
-        city=city, state=state,
+        city=city, state=state, spot=await _spot_names(spot),
     )
     # Undated media has no bucket to live in; the grid shows it in its own
     # section, so exclude it here rather than inventing a date.

@@ -175,7 +175,29 @@ async def test_scrapbook_pages_need_no_photo_flag():
     assert "m.hidden" not in s.asked[0][0]
 
 
-async def test_a_place_row_passes_its_town_and_state():
-    s, group = _Session(), {"key": "places", "items": [{"id": "x", "city": None, "state": "TX"}]}
+async def test_towns_states_and_spots_each_ask_their_own_way():
+    s = _Session()
+    group = {"key": "places", "items": [
+        {"id": "Austin|TX", "city": "Austin", "state": "TX"},
+        {"id": "|TX", "city": None, "state": "TX"},
+        {"id": "sandown house", "spot": "sandown house", "variants": ["Sandown house", "sandown-house"]},
+    ]}
     await lookup.add_samples(s, _Req({"CAN_VIEW_PHOTOS": "all"}), group)
-    assert s.asked[0][1]["rows"] == [{"i": 0, "id": "x", "city": None, "state": "TX"}]
+    assert len(s.asked) == 3
+    town, state, spot = (q for q, _ in s.asked)
+    assert "m.location_city = row.city" in town
+    assert "m.location_state = row.state" in state and "location_city" not in state
+    assert "m.place_name IN row.variants" in spot
+    assert all(i["samples"] for i in group["items"])
+
+
+def test_spellings_of_one_tag_are_one_spot_and_town_names_are_left_to_towns():
+    rows = [{"name": "Sandown house", "photos": 20}, {"name": "sandown-house", "photos": 2},
+            {"name": "Haverhill, MA", "photos": 59}, {"name": "Unknown", "photos": 1}]
+    hits = lookup.match_spots(rows, _rx("sandown"), {"haverhill ma", "haverhill"})
+    assert [(h["title"], h["photos"]) for h in hits] == [("Sandown house", 22)]
+    assert lookup.match_spots(rows, _rx("haverhill"), {"haverhill ma"}) == []
+
+
+def test_a_slug_alone_is_tidied_for_show():
+    assert lookup.spot_title(["sandown-nh-house"]) == "Sandown NH House"
