@@ -136,6 +136,9 @@ def _item_from_node(d: dict) -> dict:
         "content_date_confidence": d.get("content_date_confidence"),
         "context_type": d.get("context_type"),
         "context_subject": d.get("title"),
+        # Who sings lead on a recorded track (a cassette song), e.g. "Jimmy".
+        # The tile shows it as a chip.
+        "vocals": d.get("vocals"),
         "context_notes": d.get("notes"),
         "description": d.get("description"),
         "place_name": d.get("place_name"),
