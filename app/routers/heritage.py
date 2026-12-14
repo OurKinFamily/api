@@ -392,7 +392,10 @@ async def get_collection(collection_id: str, request: Request):
             RETURN c, item_count, child_count,
                    count(DISTINCT dm) AS descendant_item_count,
                    min(dm.content_date) AS earliest, min(dm.path) AS first_path
-            ORDER BY earliest, c.name
+            // A hand-set sort_order wins (dates alone can't place a "1960s"
+            // band after one dated 1963, or keep "not yet named" last);
+            // children without one follow, by date.
+            ORDER BY c.sort_order IS NULL, c.sort_order, earliest, c.name
             """,
             id=collection_id, me_pid=_me_pid(request),
         )

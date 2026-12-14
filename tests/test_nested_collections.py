@@ -233,3 +233,22 @@ async def test_collections_are_ordered_chronologically(monkeypatch):
     assert "min(dm.content_date) AS earliest" in seen[0]
     assert "ORDER BY earliest, c.name" in seen[0]
     assert "ORDER BY c.name\n" not in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_children_honour_a_hand_set_sort_order_before_dates(monkeypatch):
+    """Decade-only dates sort a "1960s" band ahead of one dated 1963, and a
+    "not yet named" bucket full of old photos lands first. A sort_order on the
+    child fixes both; children without one still fall back to date order."""
+    seen: list = []
+    monkeypatch.setattr(
+        "app.routers.heritage.get_session",
+        _capture_session(seen, singles=[{"c": {"id": "c1", "name": "Bands"},
+                                         "person_id": "p1", "person_name": "J",
+                                         "person_known_as": None}]),
+    )
+
+    await _get("/collections/c1")
+
+    kids = next(q for q in seen if "<-[:PART_OF]-(c:Collection)" in q)
+    assert "ORDER BY c.sort_order IS NULL, c.sort_order, earliest, c.name" in kids
