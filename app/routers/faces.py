@@ -29,6 +29,8 @@ BRAIN_DIR               = settings.photos_root / "__faces" / "brain"
 _emb_matrix   = None
 _emb_meta     = None
 _emb_lookup: dict[tuple[str, int], int] | None = None  # (photo_path, face_index) → row index
+_emb_mtime: float = 0.0  # faces_meta.json's mtime when the index above was read
+_emb_bad_mtime: float | None = None  # a mismatched pair, not worth reading again
 
 # Neo4j assigned-faces cache (all faces with any APPEARS_IN edge)
 _neo4j_assigned: set[tuple[str, int]] | None = None
@@ -131,19 +133,47 @@ def _invalidate_brain():
 
 
 def _load_embedding_index():
-    global _emb_matrix, _emb_meta, _emb_lookup
+    """The face embedding index, reloaded whenever it has been rebuilt.
+
+    The workshop rebuilds embeddings.npy + faces_meta.json nightly
+    (build_embedding_index.py, ourkin-face-index.timer), writing each to a temp
+    name and renaming it into place: the .npy first, faces_meta.json last. So a
+    new faces_meta.json mtime means a complete new pair, and a search after a
+    rebuild sees new faces without restarting the api — before this, the index
+    was read once per process and "Find more faces" missed every face added
+    since the container started *and* since the last hand-run rebuild.
+
+    The two files are bound row-for-row. If their lengths disagree (caught
+    between the two renames, or a broken build) the old index stays in use.
+    """
+    global _emb_matrix, _emb_meta, _emb_lookup, _emb_mtime, _emb_bad_mtime
+    try:
+        mtime = FACES_META_FILE.stat().st_mtime
+    except FileNotFoundError:
+        mtime = None
     with _emb_lock:
-        if _emb_matrix is not None:
+        if _emb_matrix is not None and mtime in (None, _emb_mtime, _emb_bad_mtime):
             return _emb_matrix, _emb_meta, _emb_lookup
-        if not EMBEDDINGS_NPY.exists() or not FACES_META_FILE.exists():
+        if mtime is None or not EMBEDDINGS_NPY.exists():
             return None, None, None
         import numpy as np
-        _emb_matrix = np.load(str(EMBEDDINGS_NPY))
-        _emb_meta   = json.loads(FACES_META_FILE.read_text())
-        _emb_lookup = {}
-        for idx, m in enumerate(_emb_meta):
+        matrix = np.load(str(EMBEDDINGS_NPY))
+        meta = json.loads(FACES_META_FILE.read_text())
+        if len(meta) != matrix.shape[0]:
+            _emb_bad_mtime = mtime
+            log.warning(
+                f"embedding index mismatch: {matrix.shape[0]} rows vs "
+                f"{len(meta)} meta entries; keeping the index already loaded"
+            )
+            if _emb_matrix is not None:
+                return _emb_matrix, _emb_meta, _emb_lookup
+            return None, None, None
+        lookup = {}
+        for idx, m in enumerate(meta):
             pp = m["photo_path"].replace("/photos/", "", 1) if m["photo_path"].startswith("/photos/") else m["photo_path"]
-            _emb_lookup[(pp, int(m["face_index"]))] = idx
+            lookup[(pp, int(m["face_index"]))] = idx
+        _emb_matrix, _emb_meta, _emb_lookup, _emb_mtime = matrix, meta, lookup, mtime
+        log.info(f"embedding index loaded: {len(meta):,} faces")
         return _emb_matrix, _emb_meta, _emb_lookup
 
 SAMPLE_CROPS = 6  # how many crop previews to return per cluster
