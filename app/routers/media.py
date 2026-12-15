@@ -318,9 +318,11 @@ async def _archive_file(path: str, request: Request) -> Path:
 
 async def _taken(rel: str) -> str | None:
     """The archive's date for a photo (corrections included). A kept
-    original (originals/…) shares its photo's date."""
+    original (originals/…) or version (versions/…) shares its photo's date."""
     from app.db.neo4j import get_session
     path = "archive/" + rel.removeprefix("originals/") if rel.startswith("originals/") else rel
+    if path.startswith("versions/"):      # versions/<which>/archive/…
+        path = path.split("/", 2)[-1]
     try:
         async with get_session() as s:
             rec = await (await s.run("MATCH (m:Media {path: $p}) RETURN m.timestamp AS t", p=path)).single()

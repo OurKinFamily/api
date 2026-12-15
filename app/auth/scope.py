@@ -196,12 +196,14 @@ async def resolve_people(user: dict) -> list[str] | None:
 
 def _archive_path(path: str) -> str:
     """Thumbnail and medium URLs drop 'archive/'; kept originals sit under
-    'originals/'. Both name the same photo as archive/<rest>."""
+    'originals/', and repaired and color versions under 'versions/'. All name the same photo as archive/<rest>."""
     # A video's poster image is part of the video.
     for tail in (".poster.jpg", ".poster.jpeg"):
         path = path.removesuffix(tail)
     if path.startswith("archive/"):
         return path
+    if path.startswith("versions/"):      # versions/<which>/archive/…
+        return path.split("/", 2)[-1]
     if path.startswith("originals/"):
         return "archive/" + path.removeprefix("originals/")
     return "archive/" + path

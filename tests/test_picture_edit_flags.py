@@ -13,7 +13,10 @@ EDITS = [
     ("POST", "/gallery/media/crop?path=a.jpg&x=0&y=0&w=10&h=10", "CAN_CROP"),
     ("POST", "/gallery/media/tone?path=a.jpg&shadows=10", "CAN_ADJUST_TONE"),
     ("POST", "/gallery/media/restore?path=a.jpg", "CAN_REPAIR_PHOTOS"),
-    ("POST", "/gallery/media/restore/apply?path=a.jpg", "CAN_REPAIR_PHOTOS"),
+    ("GET", "/gallery/media/restore?path=a.jpg", "CAN_REPAIR_PHOTOS"),
+    ("POST", "/gallery/media/restore/detect?path=a.jpg", "CAN_REPAIR_PHOTOS"),
+    ("POST", "/gallery/media/restore/apply?path=a.jpg&choice=repaired", "CAN_REPAIR_PHOTOS"),
+    ("POST", "/gallery/media/show?path=a.jpg&version=color", "CAN_REPAIR_PHOTOS"),
     ("DELETE", "/gallery/media/restore?path=a.jpg", "CAN_REPAIR_PHOTOS"),
     ("POST", "/gallery/media/original?path=a.jpg", "CAN_RESTORE_ORIGINAL"),
 ]

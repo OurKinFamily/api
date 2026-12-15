@@ -63,7 +63,9 @@ ENTITLED_WRITES = {
     ("POST", "/gallery/media/crop"),                              # CAN_CROP
     ("POST", "/gallery/media/tone"),                              # CAN_ADJUST_TONE
     ("POST", "/gallery/media/restore"), ("DELETE", "/gallery/media/restore"),
+    ("POST", "/gallery/media/restore/detect"),                    # CAN_REPAIR_PHOTOS
     ("POST", "/gallery/media/restore/apply"),                     # CAN_REPAIR_PHOTOS
+    ("POST", "/gallery/media/show"),                              # CAN_REPAIR_PHOTOS
     ("POST", "/gallery/media/original"),                          # CAN_RESTORE_ORIGINAL
     ("POST", "/gallery/upload"),                                  # CAN_UPLOAD
     ("POST", "/gallery/download"),        # a read: CAN_DOWNLOAD / CAN_DOWNLOAD_ORIGINALS
