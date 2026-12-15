@@ -1,6 +1,6 @@
 """Repairing, sharpening and colorizing a photograph, with a look before you leap.
 
-Runs the photo scripts in Stephen's ai-exploration project: a detector marks
+Runs the workshop's visual-enhancement service: a detector marks
 likely scratches, somebody corrects the marks by hand, and an AI then replaces
 only the marked spots and/or adds color. Both keep the photograph's own detail:
 repairs are confined to the marks, and color is laid over the original's light
@@ -35,9 +35,10 @@ import subprocess
 import time
 from pathlib import Path
 
-# Overridable, because the script lives outside the repo and will not be on a
+# The workshop repo, checked out beside this one. Overridable, and not on a
 # deployed host at all.
-PHOTO_AI_ROOT = Path(os.environ.get("PHOTO_AI_ROOT", Path.home() / "Documents/ai-exploration"))
+PHOTO_AI_ROOT = Path(os.environ.get("PHOTO_AI_ROOT") or
+                     Path(__file__).resolve().parents[3] / "workshop/services/visual-enhancement")
 JOB_SCRIPT = "photo_job.py"
 
 # Previews live under the photos root so the existing media route can serve
@@ -69,8 +70,8 @@ def job_dir(photos_root: Path, rel_path: str) -> Path:
 
 
 def _command(*args) -> list[str]:
-    python = PHOTO_AI_ROOT / "venv-qwenimage/bin/python"
-    script = PHOTO_AI_ROOT / "image-gen" / JOB_SCRIPT
+    python = PHOTO_AI_ROOT / "venv/bin/python"
+    script = PHOTO_AI_ROOT / JOB_SCRIPT
     if not python.is_file() or not script.is_file():
         raise RuntimeError(f"The photo AI isn't installed at {PHOTO_AI_ROOT}.")
     return [str(python), str(script), *map(str, args)]
