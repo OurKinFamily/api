@@ -10,6 +10,9 @@ Sharpening is different: the AI redraws the picture, so some of the detail is
 its guess. Faces are found first and put back untouched (only their contrast
 changes, with the rest), and somebody can add to what is protected.
 
+Filling a missing piece is a guess too: the AI draws what somebody says belongs
+in a hole they marked. Never over a face, whatever was marked.
+
 Several versions are made as PREVIEWS beside the archive, touching nothing. The
 photograph is replaced only once somebody has picked one. That split is the
 whole point: a machine's opinion about what a photograph used to look like is
@@ -47,8 +50,9 @@ PREVIEW_DIR = "__restore"
 
 DETECT_TIMEOUT_SECONDS = 120
 VERSIONS = 3
-CHOICE = re.compile(r"repaired|sharpened|color\d{1,3}")
+CHOICE = re.compile(r"repaired|sharpened|(color|filled)\d{1,3}")
 STEPS = ("repair", "sharpen", "color")   # always done in this order
+FILL = "fill"                            # or this, on its own
 
 # Where the pre-restoration photograph goes, mirroring the archive's own shape
 # minus the "archive/" prefix: archive/1951/04/x.jpg -> originals/1951/04/x.jpg.
@@ -84,9 +88,10 @@ def _source(photos_root: Path, rel_path: str) -> Path:
     return src
 
 
-def detect_marks(photos_root: Path, rel_path: str, *, damage=True, faces=False) -> dict:
+def detect_marks(photos_root: Path, rel_path: str, *, damage=True, faces=False, tight=False) -> dict:
     """Mark likely damage in red and/or faces in green. Returns {damage, faces}:
-    the paths of see-through PNGs, or None. Doesn't use the graphics card."""
+    the paths of see-through PNGs, or None. tight: no margin around the faces,
+    for filling a hole beside one. Doesn't use the graphics card."""
     src = _source(photos_root, rel_path)
     if job_status(photos_root, rel_path)["state"] == "running":
         raise Busy("This photo is already being worked on.")
@@ -97,6 +102,8 @@ def detect_marks(photos_root: Path, rel_path: str, *, damage=True, faces=False) 
         command.append(str(folder / "marks.png"))
     if faces:
         command += ["--faces", str(folder / "faces.png")]
+        if tight:
+            command.append("--tight")
     try:
         subprocess.run(command, check=True, capture_output=True, timeout=DETECT_TIMEOUT_SECONDS)
     except subprocess.CalledProcessError as e:
@@ -117,15 +124,19 @@ def _png(data_url: str) -> bytes:
 
 
 def start_job(photos_root: Path, rel_path: str, *, steps: list[str], colors: str = "",
-              marks: str | None = None, protect: str | None = None, more: bool = False) -> None:
+              marks: str | None = None, protect: str | None = None, text: str = "", more: bool = False) -> None:
     """Start making versions in the background; job_status() says how far it is.
 
-    marks: the corrected damage as a PNG data URL. protect: the same, for what
-    sharpening must leave alone. more: add color versions to the ones already
-    there instead of starting over.
+    marks: the corrected damage, or the hole to fill, as a PNG data URL.
+    protect: the same, for what sharpening must leave alone. text: what belongs
+    in the hole. more: add color or filled versions to the ones already there
+    instead of starting over.
     """
-    if not steps or not set(steps) <= set(STEPS):
+    fill = steps == [FILL]
+    if not steps or not (fill or set(steps) <= set(STEPS)):
         raise ValueError("Choose what to do with the photo.")
+    if fill and not more and not (marks and text.strip()):
+        raise ValueError("Mark the missing piece, and say what belongs there.")
     if "sharpen" in steps and not more and not protect:
         raise ValueError("The faces have to be checked before sharpening.")
     src = _source(photos_root, rel_path)
@@ -133,10 +144,13 @@ def start_job(photos_root: Path, rel_path: str, *, steps: list[str], colors: str
     if job_status(photos_root, rel_path)["state"] == "running":
         raise Busy("This photo is already being worked on.")
 
+    hole = folder / "marks.png", folder / "text.txt"
+    if fill and more and not all(file.is_file() for file in hole):
+        raise ValueError("The marks aren't there any more. Start again.")
     pictures = {name: _png(data) for name, data in (("marks", marks), ("protect", protect)) if data and not more}
 
     command = _command("run", src, folder, "--count", VERSIONS,
-                       "--steps", *(["color"] if more else [s for s in STEPS if s in steps]))
+                       "--steps", *(steps if fill else ["color"] if more else [s for s in STEPS if s in steps]))
     if colors.strip():
         command.append(f"--colors={colors.strip()}")
     if not more:
@@ -145,6 +159,12 @@ def start_job(photos_root: Path, rel_path: str, *, steps: list[str], colors: str
     for name, picture in pictures.items():
         (folder / f"{name}.png").write_bytes(picture)
         command += [f"--{name}", str(folder / f"{name}.png")]
+    if fill:
+        if more:
+            command += ["--marks", str(hole[0])]
+        else:
+            hole[1].write_text(text.strip())   # for making more of the same
+        command.append(f"--text={hole[1].read_text()}")
 
     # Written before the script gets going, so a look in between says
     # "running". The script replaces it with its own, pid included.
@@ -179,8 +199,9 @@ def job_status(photos_root: Path, rel_path: str) -> dict:
         alive = _is_our_job(status["pid"]) if status["pid"] else age < 15
         if not alive:
             status.update(state="failed", error="It stopped unexpectedly. You can try again.")
-    colors = sorted(folder.glob("color*.png"), key=lambda p: int(p.stem.removeprefix("color")))
-    names = [p.stem for p in (folder / "repaired.png", folder / "sharpened.png", *colors) if p.is_file()]
+    numbered = [p for kind in ("filled", "color")
+                for p in sorted(folder.glob(f"{kind}*.png"), key=lambda p: int(p.stem.removeprefix(kind)))]
+    names = [p.stem for p in (folder / "repaired.png", folder / "sharpened.png", *numbered) if p.is_file()]
     return {"state": status["state"], "stage": status["stage"], "error": status["error"], "versions": names}
 
 
@@ -237,7 +258,7 @@ def apply_version(photos_root: Path, rel_path: str, choice: str, *, was_repaired
     original = preserve_original(photos_root, rel_path)
     old_size = _size(src)
     new_size = _size(preview)
-    name = "color" if choice.startswith("color") else choice
+    name = choice.rstrip("0123456789")
 
     curve = None
     if contrast != 50 and version_path(photos_root, rel_path, "sharpened").is_file():
@@ -249,13 +270,14 @@ def apply_version(photos_root: Path, rel_path: str, choice: str, *, was_repaired
             and not any(kept_path(photos_root, rel_path, n).is_file() for n in KEPT)
             and not version_path(photos_root, rel_path, "repaired").is_file()):
         _copy_with_faces(src, kept_path(photos_root, rel_path, "repaired"))
-    for earlier in KEPT[:KEPT.index(name)]:
+    for earlier in ("repaired", "sharpened")[:max(0, KEPT.index(name) - 1)]:
         made_from = version_path(photos_root, rel_path, earlier)
         if made_from.is_file():
             _keep_version(photos_root, rel_path, earlier, made_from, curve if earlier == "sharpened" else None)
     _keep_version(photos_root, rel_path, name, preview, None if name == "repaired" else curve)
-    for later in KEPT[KEPT.index(name) + 1:]:
-        forget_version(photos_root, rel_path, later)   # made from an earlier one of these
+    if name != "filled":   # which may have been made from any of them, so they all stay
+        for later in KEPT[KEPT.index(name) + 1:]:
+            forget_version(photos_root, rel_path, later)   # made from an earlier one of these
 
     _replace_pixels(kept_path(photos_root, rel_path, name), src)
     faces = _rescale_faces(src, new_size[0] / old_size[0], new_size[1] / old_size[1])
@@ -269,12 +291,12 @@ def apply_version(photos_root: Path, rel_path: str, choice: str, *, was_repaired
 
 
 # ── the kept versions ────────────────────────────────────────────────────────
-# /photos/versions/{repaired,sharpened,color}/<the photograph's whole path>, in the
+# /photos/versions/{filled,repaired,sharpened,color}/<the photograph's whole path>, in the
 # photograph's own format, each with the face boxes that match its pixels. The
 # original is the third, under originals/ where every edit has always kept it.
 
 VERSIONS_DIR = "versions"
-KEPT = ("repaired", "sharpened", "color")   # in the order they are made
+KEPT = ("filled", "repaired", "sharpened", "color")   # in the order they are usually made
 
 
 def kept_path(photos_root: Path, rel_path: str, name: str) -> Path:
