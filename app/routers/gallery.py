@@ -17,7 +17,7 @@ import asyncio
 
 from starlette.background import BackgroundTask
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from app.config import settings, with_v
 from app.deps import can, require
 from app.auth.scope import can_see, mark_linkable, photo_where
@@ -1237,75 +1237,139 @@ async def _repairable(session, path: str) -> dict:
     return {"ok": True, "reason": None}
 
 
-@router.post("/media/restore", dependencies=[require("CAN_REPAIR_PHOTOS")])
-async def restore_preview(request: Request, path: str = Query(...)):
-    """Restore a photograph — to a PREVIEW, leaving the original alone.
+class RestoreBody(BaseModel):
+    steps: list[Literal["repair", "sharpen", "color"]] = Field(min_length=1, max_length=3)
+    colors: str = Field("", max_length=500)
+    marks: str | None = None      # the damage, corrected by hand: a PNG data URL
+    protect: str | None = None    # where sharpening may not change anything, the same way
+    more: bool = False            # add color versions to the ones already made
 
-    Takes about fifteen seconds. Nothing is written over until `/restore/apply`
-    is called, because a restoration is a machine's opinion about what a
-    photograph used to look like: usually right, and "usually" is exactly why
-    somebody should see it first.
-    """
-    from app.services.restore import make_preview
 
-    # Checked before the graphics card is touched — a refusal here costs
-    # nothing, a run that won't fit costs minutes and then fails.
+# The AI redraws at about 1280 pixels, so a larger scan comes out softer, not
+# sharper. About nine in ten of the old scans are smaller than this.
+SHARPEN_MAX_SIDE = 2500
+
+
+async def _check_sharpenable(path: str) -> None:
+    async with get_session() as session:
+        rec = await (await session.run(
+            "MATCH (m:Media {path: $path}) RETURN m.width AS w, m.height AS h", path=path)).single()
+    if rec and max(rec["w"] or 0, rec["h"] or 0) > SHARPEN_MAX_SIDE:
+        raise HTTPException(400, "This scan is already large, and sharpening would make it softer.")
+
+
+async def _check_repairable(path: str) -> None:
+    # Checked before any work starts — a refusal here costs nothing, a run
+    # that won't fit costs minutes and then fails.
     async with get_session() as session:
         check = await _repairable(session, path)
     if not check["ok"]:
         raise HTTPException(400, check["reason"])
 
+
+def _restore_error(doing: str, path: str, e: Exception) -> HTTPException:
+    from app.services.restore import Busy
+    code = {Busy: 409, FileNotFoundError: 404, ValueError: 400}.get(type(e), 500)
+    if code == 500:
+        log.warning(f"{doing} failed for {path!r}: {e}")
+    return HTTPException(code, str(e))
+
+
+@router.post("/media/restore/detect", dependencies=[require("CAN_REPAIR_PHOTOS")])
+async def restore_detect(path: str = Query(...), damage: bool = True, faces: bool = False):
+    """Mark likely scratches and spots, for somebody to correct before a
+    repair, and/or the faces sharpening will leave alone. A few seconds,
+    without the graphics card."""
+    from app.services.restore import detect_marks
+
+    await _check_repairable(path)
     try:
-        result = await asyncio.to_thread(make_preview, settings.photos_root, path)
-    except FileNotFoundError as e:
-        raise HTTPException(404, str(e))
+        found = await asyncio.to_thread(detect_marks, settings.photos_root, path, damage=damage, faces=faces)
     except Exception as e:
-        log.warning(f"restore preview failed for {path!r}: {e}")
-        raise HTTPException(500, f"could not restore: {e}")
+        raise _restore_error("finding damage", path, e)
+    return {f"{name}_url": file and with_v(f"/api/media/{file}") for name, file in found.items()}
+
+
+@router.post("/media/restore", dependencies=[require("CAN_REPAIR_PHOTOS")])
+async def restore_start(request: Request, body: RestoreBody, path: str = Query(...)):
+    """Start making repaired, sharpened and/or colorized versions, leaving the photograph
+    alone. Takes a minute or two; GET the same path for progress.
+
+    Nothing is written over until `/restore/apply` is called, because a
+    restoration is a machine's opinion about what a photograph used to look
+    like: usually right, and "usually" is exactly why somebody should see it
+    first.
+    """
+    from app.services.restore import start_job
+
+    await _check_repairable(path)
+    if "sharpen" in body.steps and not body.more:
+        await _check_sharpenable(path)
+    try:
+        await asyncio.to_thread(start_job, settings.photos_root, path, steps=body.steps, colors=body.colors,
+                                marks=body.marks, protect=body.protect, more=body.more)
+    except Exception as e:
+        raise _restore_error("starting a repair", path, e)
 
     logger.bind(
-        event="media.restore.previewed", path=path,
+        event="media.restore.started", path=path, steps=body.steps, more=body.more,
         by=getattr(request.state, "user_email", None),
         request_id=getattr(request.state, "request_id", None),
-    ).info("restore preview made")
+    ).info("restore versions started")
+    return await restore_status(path)
 
-    return {**result, "preview_url": with_v(f"/api/media/{result['preview']}")}
+
+@router.get("/media/restore", dependencies=[require("CAN_REPAIR_PHOTOS")])
+async def restore_status(path: str = Query(...)):
+    """How far it is, and the versions finished so far."""
+    from app.services.restore import job_status, tones, version_path
+
+    try:
+        status = job_status(settings.photos_root, path)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    root = settings.photos_root.resolve()
+    return {**status, "tones": tones(settings.photos_root, path), "versions": [
+        {"name": name, "url": with_v(
+            f"/api/media/{version_path(settings.photos_root, path, name).relative_to(root)}")}
+        for name in status["versions"]]}
 
 
 @router.delete("/media/restore", status_code=204, dependencies=[require("CAN_REPAIR_PHOTOS")])
 async def restore_discard(path: str = Query(...)):
-    """Throw the preview away. The photograph was never touched."""
-    from app.services.restore import discard_preview
+    """Stop, and throw the versions away. The photograph was never touched."""
+    from app.services.restore import discard_versions
 
-    discard_preview(settings.photos_root, path)
+    try:
+        await asyncio.to_thread(discard_versions, settings.photos_root, path)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @router.post("/media/restore/apply", dependencies=[require("CAN_REPAIR_PHOTOS")])
-async def restore_apply(request: Request, path: str = Query(...)):
-    """Accept the restoration, replacing the original.
+async def restore_apply(request: Request, path: str = Query(...), choice: str = Query(...),
+                        contrast: Literal["0", "25", "50", "75", "100"] = "50"):
+    """Keep one version, replacing the photograph and deleting the others —
+    except the repaired and sharpened ones it was made from, which are kept too.
 
-    The pre-restoration photograph is copied to originals/ first, mirroring
-    the archive's shape, so this is undoable — unlike cropping, which keeps
-    nothing. A restoration is a model's repainting of the picture, and the scan
-    is the record of the print.
-
-    The pipeline writes PNG and this re-encodes to the original's format,
-    because the archive identifies a photograph by its path — a changed
-    extension would orphan the Media node, the sidecars and every face crop.
+    The photograph as it was is copied to originals/ first, mirroring the
+    archive's shape, so this is undoable.
     """
-    from app.services.restore import apply_preview
+    from app.services.restore import apply_version
 
+    await _check_repairable(path)
+    async with get_session() as session:
+        rec = await (await session.run(
+            "MATCH (m:Media {path: $path}) RETURN m.restored AS restored", path=path)).single()
     try:
-        result = apply_preview(
-            settings.photos_root, path,
+        result = await asyncio.to_thread(
+            apply_version, settings.photos_root, path, choice, was_repaired=bool(rec and rec["restored"]),
+            contrast=int(contrast),
             thumbs_root=settings.photos_root / "__thumbs",
             cache_roots=(Path("/tmp/thumbs"), Path("/tmp/medium")),
         )
-    except FileNotFoundError as e:
-        raise HTTPException(404, str(e))
     except Exception as e:
-        log.warning(f"restore apply failed for {path!r}: {e}")
-        raise HTTPException(500, f"could not apply: {e}")
+        raise _restore_error("keeping a version", path, e)
 
     async with get_session() as session:
         before = await history.image_state(session, path)
@@ -1314,10 +1378,11 @@ async def restore_apply(request: Request, path: str = Query(...)):
             "SET m.width = $w, m.height = $h, m.media_version = $v, m.restored = true",
             path=path, w=result["width"], h=result["height"], v=result["version"],
         )
-    await history.record_image(request, path, "repair", before, result)
+    await history.record_image(request, path, {"repaired": "repair", "sharpened": "sharpen"}.get(choice, "colorize"),
+                               before, result)
 
     logger.bind(
-        event="media.restored", path=path,
+        event="media.restored", path=path, choice=choice, contrast=contrast,
         width=result["width"], height=result["height"],
         faces_moved=result["faces_moved"],
         original=result["original"],
@@ -1325,6 +1390,43 @@ async def restore_apply(request: Request, path: str = Query(...)):
         request_id=getattr(request.state, "request_id", None),
     ).info("restoration applied")
 
+    return result
+
+
+@router.post("/media/show", dependencies=[require("CAN_REPAIR_PHOTOS")])
+async def show_version_endpoint(request: Request, path: str = Query(...),
+                                version: Literal["original", "repaired", "sharpened", "color"] = Query(...)):
+    """Choose which kept version is the photograph, everywhere it's shown.
+    The others stay kept, so this can always be changed back."""
+    from app.services.restore import show_version
+
+    try:
+        result = await asyncio.to_thread(
+            show_version, settings.photos_root, path, version,
+            thumbs_root=settings.photos_root / "__thumbs",
+            cache_roots=(Path("/tmp/thumbs"), Path("/tmp/medium")),
+        )
+    except Exception as e:
+        raise _restore_error("showing a version", path, e)
+
+    async with get_session() as session:
+        before = await history.image_state(session, path)
+        await session.run(
+            "MATCH (m:Media {path: $path}) "
+            "SET m.width = $w, m.height = $h, m.media_version = $v, m.restored = $restored",
+            path=path, w=result["width"], h=result["height"], v=result["version"],
+            restored=version != "original",
+        )
+        # Boxes from before a crop are back, so the people it took off are too.
+        retagged = await _retag_from_original(session, path) if result["faces_replaced"] else []
+    await history.record_image(request, path, f"show {version}", before, result)
+    for t in retagged:
+        await history.record_tag(request, path, "back_with_original", t)
+    logger.bind(
+        event="media.version_shown", path=path, version=version,
+        by=getattr(request.state, "user_email", None),
+        request_id=getattr(request.state, "request_id", None),
+    ).info("photo version chosen")
     return result
 
 
@@ -1827,6 +1929,14 @@ async def _media_detail(path: str) -> dict:
         if (settings.photos_root / original_rel).is_file()
         else None
     )
+    # Repaired and color versions kept beside it, and which one this is now.
+    from app.services.restore import kept_versions
+    kept = await asyncio.to_thread(kept_versions, settings.photos_root, path)
+    base["versions"] = kept and {
+        "showing": kept["showing"],
+        "choices": [{"name": name, "url": with_v(f"/api/media/{file.relative_to(settings.photos_root)}")}
+                    for name, file in kept["paths"].items()],
+    }
 
     # Query Neo4j for people (with face_index + crop_path from relationship)
     # and the Media node itself (for heritage fields).
