@@ -210,3 +210,65 @@ def test_faces_added_since_survive_switching_to_a_different_size(photos):
 def test_sharpening_needs_the_faces_checked_first(photos):
     with pytest.raises(ValueError, match="faces"):
         restore.start_job(photos, PATH, steps=["sharpen"])
+
+
+# ── filling a missing piece ──────────────────────────────────────────────────
+
+HOLE = "data:image/png;base64,iVBORw0KGgo="   # enough of a PNG to be taken for one
+
+
+@pytest.fixture
+def commands(monkeypatch):
+    """What would have been run, instead of running it."""
+    run = []
+    monkeypatch.setattr(restore, "_command", lambda *args: [str(a) for a in args])
+    monkeypatch.setattr(restore.subprocess, "Popen", lambda command, **_: run.append(command))
+    monkeypatch.setattr(restore.subprocess, "run", lambda command, **_: run.append(command))
+    return run
+
+
+def test_filling_passes_on_the_hole_and_what_belongs_there(photos, commands):
+    restore.start_job(photos, PATH, steps=["fill"], marks=HOLE, text=" --his shoulder ")
+    marks = restore.job_dir(photos, PATH) / "marks.png"
+    assert commands[0][-3:] == ["--marks", str(marks), "--text=--his shoulder"]
+    assert commands[0][commands[0].index("--steps") + 1] == "fill"
+    (marks.parent / "status.json").write_text(json.dumps({"state": "done", "stage": "", "error": None, "pid": None}))
+    restore.start_job(photos, PATH, steps=["fill"], more=True)   # the same hole and words again
+    assert commands[1][-3:] == commands[0][-3:] and marks.is_file()
+
+
+@pytest.mark.parametrize("wrong", [
+    {"steps": ["fill"], "text": "his shoulder"},
+    {"steps": ["fill"], "marks": HOLE, "text": "  "},
+    {"steps": ["fill", "color"], "marks": HOLE, "text": "his shoulder"},
+    {"steps": ["fill"], "more": True},
+])
+def test_filling_needs_a_hole_and_words_and_is_done_alone(photos, commands, wrong):
+    with pytest.raises(ValueError):
+        restore.start_job(photos, PATH, **wrong)
+    assert not commands
+
+
+def test_the_faces_can_be_found_without_a_margin(photos, commands):
+    restore.detect_marks(photos, PATH, damage=False, faces=True, tight=True)
+    restore.detect_marks(photos, PATH, damage=False, faces=True)
+    assert [c[-1] == "--tight" for c in commands] == [True, False]
+
+
+def test_filling_deletes_no_other_version(photos):
+    """It may have been made from any of them, so none is out of date."""
+    _versions(photos, "repaired", "color1")
+    restore.apply_version(photos, PATH, "color1")
+    _versions(photos, "filled1", "filled2")
+    assert restore.job_status(photos, PATH)["versions"] == ["filled1", "filled2"]
+    assert restore.apply_version(photos, PATH, "filled2")["showing"] == "filled"
+    kept = _now(photos)
+    assert list(kept["paths"]) == ["original", "filled", "repaired", "color"] and kept["showing"] == "filled"
+
+
+def test_a_repair_made_from_a_filled_photo_keeps_the_filled_one(photos):
+    _versions(photos, "filled1")
+    restore.apply_version(photos, PATH, "filled1")
+    _versions(photos, "repaired", "color1")
+    restore.apply_version(photos, PATH, "color1")
+    assert list(_now(photos)["paths"]) == ["original", "filled", "repaired", "color"]

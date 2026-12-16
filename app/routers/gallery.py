@@ -1238,11 +1238,12 @@ async def _repairable(session, path: str) -> dict:
 
 
 class RestoreBody(BaseModel):
-    steps: list[Literal["repair", "sharpen", "color"]] = Field(min_length=1, max_length=3)
+    steps: list[Literal["repair", "sharpen", "color", "fill"]] = Field(min_length=1, max_length=3)
     colors: str = Field("", max_length=500)
-    marks: str | None = None      # the damage, corrected by hand: a PNG data URL
+    marks: str | None = None      # the damage or the hole, marked by hand: a PNG data URL
     protect: str | None = None    # where sharpening may not change anything, the same way
-    more: bool = False            # add color versions to the ones already made
+    text: str = Field("", max_length=500)   # what belongs in the hole
+    more: bool = False            # add color or filled versions to the ones already made
 
 
 # The AI redraws at about 1280 pixels, so a larger scan comes out softer, not
@@ -1276,15 +1277,17 @@ def _restore_error(doing: str, path: str, e: Exception) -> HTTPException:
 
 
 @router.post("/media/restore/detect", dependencies=[require("CAN_REPAIR_PHOTOS")])
-async def restore_detect(path: str = Query(...), damage: bool = True, faces: bool = False):
+async def restore_detect(path: str = Query(...), damage: bool = True, faces: bool = False,
+                         tight: bool = False):
     """Mark likely scratches and spots, for somebody to correct before a
-    repair, and/or the faces sharpening will leave alone. A few seconds,
-    without the graphics card."""
+    repair, and/or the faces the AI will leave alone (tight: without a margin,
+    for filling beside them). A few seconds, without the graphics card."""
     from app.services.restore import detect_marks
 
     await _check_repairable(path)
     try:
-        found = await asyncio.to_thread(detect_marks, settings.photos_root, path, damage=damage, faces=faces)
+        found = await asyncio.to_thread(detect_marks, settings.photos_root, path, damage=damage, faces=faces,
+                                        tight=tight)
     except Exception as e:
         raise _restore_error("finding damage", path, e)
     return {f"{name}_url": file and with_v(f"/api/media/{file}") for name, file in found.items()}
@@ -1292,7 +1295,7 @@ async def restore_detect(path: str = Query(...), damage: bool = True, faces: boo
 
 @router.post("/media/restore", dependencies=[require("CAN_REPAIR_PHOTOS")])
 async def restore_start(request: Request, body: RestoreBody, path: str = Query(...)):
-    """Start making repaired, sharpened and/or colorized versions, leaving the photograph
+    """Start making repaired, sharpened and/or colorized versions, or filled ones, leaving the photograph
     alone. Takes a minute or two; GET the same path for progress.
 
     Nothing is written over until `/restore/apply` is called, because a
@@ -1307,7 +1310,7 @@ async def restore_start(request: Request, body: RestoreBody, path: str = Query(.
         await _check_sharpenable(path)
     try:
         await asyncio.to_thread(start_job, settings.photos_root, path, steps=body.steps, colors=body.colors,
-                                marks=body.marks, protect=body.protect, more=body.more)
+                                marks=body.marks, protect=body.protect, text=body.text, more=body.more)
     except Exception as e:
         raise _restore_error("starting a repair", path, e)
 
@@ -1346,6 +1349,9 @@ async def restore_discard(path: str = Query(...)):
         raise HTTPException(400, str(e))
 
 
+_EDIT_NAMES = {"repaired": "repair", "sharpened": "sharpen", "color": "colorize", "filled": "fill"}
+
+
 @router.post("/media/restore/apply", dependencies=[require("CAN_REPAIR_PHOTOS")])
 async def restore_apply(request: Request, path: str = Query(...), choice: str = Query(...),
                         contrast: Literal["0", "25", "50", "75", "100"] = "50"):
@@ -1378,7 +1384,7 @@ async def restore_apply(request: Request, path: str = Query(...), choice: str = 
             "SET m.width = $w, m.height = $h, m.media_version = $v, m.restored = true",
             path=path, w=result["width"], h=result["height"], v=result["version"],
         )
-    await history.record_image(request, path, {"repaired": "repair", "sharpened": "sharpen"}.get(choice, "colorize"),
+    await history.record_image(request, path, _EDIT_NAMES[choice.rstrip("0123456789")],
                                before, result)
 
     logger.bind(
@@ -1395,7 +1401,7 @@ async def restore_apply(request: Request, path: str = Query(...), choice: str = 
 
 @router.post("/media/show", dependencies=[require("CAN_REPAIR_PHOTOS")])
 async def show_version_endpoint(request: Request, path: str = Query(...),
-                                version: Literal["original", "repaired", "sharpened", "color"] = Query(...)):
+                                version: Literal["original", "filled", "repaired", "sharpened", "color"] = Query(...)):
     """Choose which kept version is the photograph, everywhere it's shown.
     The others stay kept, so this can always be changed back."""
     from app.services.restore import show_version
