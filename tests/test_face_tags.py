@@ -140,3 +140,26 @@ async def test_no_about_someone_without_a_face_model_records_nothing(graph, monk
     _as(monkeypatch, {"CAN_REJECT_FACE_GUESSES": "all"})
     r = await _post("/face-tags/reject", {"photo_path": PATH, "face_indexes": [1], "person_id": "p-new"})
     assert r.json() == {"added": 0} and graph["recorded"] == []
+
+
+async def test_a_tag_on_the_whole_photo_can_be_removed_and_put_back(graph, monkeypatch):
+    # Bug (2026-12-17): people tagged with no face had an x that did nothing,
+    # because removing a tag always asked for a face.
+    import app.services.brain as brain
+    taught = []
+    monkeypatch.setattr(brain, "append_negatives", lambda pid, items: taught.append(pid) or 1)
+
+    async def put_whole(s, path, pid, props):
+        graph["tags"][(path, None, pid)] = dict(props or {})
+    monkeypatch.setattr(ft, "_put_whole_tag", put_whole)
+    graph["tags"] = {(PATH, None, "p-bob"): {}, (PATH, 2, "p-bob"): {}}
+    _as(monkeypatch, {"CAN_UNTAG_OWN_FACES": "all"})
+    body = {"photo_path": PATH, "face_index": None, "person_id": "p-bob"}
+    assert (await _post("/face-tags/untag", body)).status_code == 403    # nobody recorded: the owner's
+    _as(monkeypatch, {"CAN_UNTAG_ANY_FACE": "all"})
+    assert (await _post("/face-tags/untag", body)).status_code == 200
+    assert list(graph["tags"]) == [(PATH, 2, "p-bob")]                   # the face keeps its name
+    change = graph["recorded"][-1]
+    assert change["face_index"] is None and change["taught_no"] is False and taught == []
+    await ft.undo({"id": 1, "thing_id": PATH, "after": change}, None)
+    assert (PATH, None, "p-bob") in graph["tags"]

@@ -43,7 +43,7 @@ class TagBody(BaseModel):
 
 class UntagBody(BaseModel):
     photo_path: str
-    face_index: int
+    face_index: int | None = None  # None: a tag on the whole photo, tied to no face
     person_id: str
 
 
@@ -105,6 +105,14 @@ def _guess_for(photo_path: str, face_index: int) -> str | None:
 
 
 # ── graph steps, shared by the actions and their undos ───────────────────────
+#
+# A face index of None is a tag on the whole photo: the person is in it, but no
+# face was found (or none was picked). Cypher never matches a null inside
+# {face_index: $fi}, so those are asked for by name.
+
+def _this_tag(fi: int | None) -> str:
+    return "r.face_index IS NULL" if fi is None else "r.face_index = $fi"
+
 
 async def _put_tag(session, photo_path: str, fi: int, person_id: str, props: dict | None = None,
                    tagged_by: str | None = None) -> bool:
@@ -124,19 +132,31 @@ async def _put_tag(session, photo_path: str, fi: int, person_id: str, props: dic
     return bool(rec)
 
 
-async def _tag_props(session, photo_path: str, fi: int, person_id: str) -> dict | None:
-    rec = await (await session.run(
+async def _put_whole_tag(session, photo_path: str, person_id: str, props: dict | None) -> None:
+    # CREATE, not MERGE: MERGE would settle for a tag this person has on a face.
+    await session.run(
         """
-        MATCH (:Person {id: $pid})-[r:APPEARS_IN {face_index: $fi}]->(:Media {path: $path})
-        RETURN properties(r) AS props
+        MATCH (p:Person {id: $pid}), (m:Media {path: $path})
+        CREATE (p)-[r:APPEARS_IN]->(m)
+        SET r = $props
+        """, pid=person_id, path=photo_path, props=dict(props or {}))
+
+
+async def _tag_props(session, photo_path: str, fi: int | None, person_id: str) -> dict | None:
+    rec = await (await session.run(
+        f"""
+        MATCH (:Person {{id: $pid}})-[r:APPEARS_IN]->(:Media {{path: $path}})
+        WHERE {_this_tag(fi)}
+        RETURN properties(r) AS props LIMIT 1
         """, pid=person_id, path=photo_path, fi=fi)).single()
     return dict(rec["props"]) if rec else None
 
 
-async def _drop_tag(session, photo_path: str, fi: int, person_id: str) -> None:
+async def _drop_tag(session, photo_path: str, fi: int | None, person_id: str) -> None:
     await session.run(
-        """
-        MATCH (:Person {id: $pid})-[r:APPEARS_IN {face_index: $fi}]->(:Media {path: $path})
+        f"""
+        MATCH (:Person {{id: $pid}})-[r:APPEARS_IN]->(:Media {{path: $path}})
+        WHERE {_this_tag(fi)}
         DELETE r
         """, pid=person_id, path=photo_path, fi=fi)
 
@@ -191,12 +211,15 @@ async def untag(body: UntagBody, request: Request):
         await _drop_tag(session, body.photo_path, body.face_index, body.person_id)
         name = await _name(session, body.person_id)
     negatives = 0
-    try:
-        from app.services.brain import append_negatives
-        negatives = append_negatives(body.person_id, [(body.photo_path, body.face_index)])
-    except Exception as e:   # noqa: BLE001
-        logger.warning("could not record negative for {}: {}", body.person_id, e)
-    await _rebuild_brain(body.person_id)
+    if body.face_index is None:
+        _forget_caches()         # no face, so nothing for the recognizer to learn
+    else:
+        try:
+            from app.services.brain import append_negatives
+            negatives = append_negatives(body.person_id, [(body.photo_path, body.face_index)])
+        except Exception as e:   # noqa: BLE001
+            logger.warning("could not record negative for {}: {}", body.person_id, e)
+        await _rebuild_brain(body.person_id)
     await history.record(request, "face", body.photo_path, None,
                          {"action": "untag", "face_index": body.face_index, "person_id": body.person_id,
                           "name": name, "props": props, "taught_no": bool(negatives)})
@@ -284,7 +307,10 @@ async def undo(ch: dict, request: Request, batch_id: str | None = None) -> dict:
         elif action == "untag":
             if await _tag_props(session, path, fi, pid) is not None:
                 raise HTTPException(409, CHANGED_SINCE)
-            await _put_tag(session, path, fi, pid, props=a.get("props"))
+            if fi is None:
+                await _put_whole_tag(session, path, pid, a.get("props"))
+            else:
+                await _put_tag(session, path, fi, pid, props=a.get("props"))
             if a.get("taught_no"):
                 remove_negatives(pid, [(path, fi)])
             back = {"action": "tag", "face_index": fi, "person_id": pid, "name": a.get("name")}
@@ -301,7 +327,7 @@ async def undo(ch: dict, request: Request, batch_id: str | None = None) -> dict:
             back = {"action": "unreject", "face_index": fi, "person_id": pid, "name": a.get("name")}
         else:
             raise HTTPException(409, "That kind of face change can't be undone here.")
-    if pid:
+    if pid and fi is not None:
         await _rebuild_brain(pid)
     else:
         _forget_caches()
